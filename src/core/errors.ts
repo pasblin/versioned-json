@@ -229,7 +229,9 @@ const versionErrorParts = (
 
 /**
  * Raised when the input document does not carry the configured version field
- * and no `assumeVersion` fallback was provided.
+ * and no `assumeVersion` fallback was provided. When the registry uses
+ * `resolveVersion`, no field is read: `versionField` still holds the
+ * registry's configured field name, and the message comes from the issue.
  *
  * @public
  */

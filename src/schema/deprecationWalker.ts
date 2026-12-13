@@ -15,6 +15,7 @@
  */
 
 import { InvalidRegistryError } from '../core/errors.js';
+import { renderValue } from '../core/render.js';
 import type { ValidationIssue, Version } from '../core/types.js';
 
 import { DEPRECATED_FIELD_CODE, type DeprecatedField } from './deprecation.js';
@@ -51,6 +52,17 @@ export const parseDeprecatedPaths = (
   deprecated: readonly DeprecatedField[],
 ): void => {
   for (const field of deprecated) {
+    // Hand-built schemas (JavaScript) may hold anything here.
+    const entry: unknown = field;
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      typeof (entry as { path?: unknown }).path !== 'string'
+    ) {
+      throw new InvalidRegistryError(
+        `Schema version ${String(version)} declares an invalid deprecated entry: ${renderValue(entry)}; expected an object with a string "path".`,
+      );
+    }
     try {
       parseDeprecatedField(field);
     } catch (cause) {

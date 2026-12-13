@@ -76,9 +76,13 @@ export interface SchemaInput<V extends Version, T> {
 export const defineSchema = <V extends Version, T>(input: SchemaInput<V, T>): Schema<V, T> => {
   // Each descriptor is copied and frozen: the walker caches parsed paths per
   // descriptor reference, so a caller mutating its own object later must not
-  // be able to make that cache stale.
+  // be able to make that cache stale. A non-object entry (possible from
+  // JavaScript) is kept as is, so parseDeprecatedPaths reports it verbatim.
   const deprecated = Object.freeze(
-    (input.deprecated ?? []).map((field): DeprecatedField => Object.freeze({ ...field })),
+    (input.deprecated ?? []).map((field): DeprecatedField => {
+      const value: unknown = field;
+      return typeof value === 'object' && value !== null ? Object.freeze({ ...field }) : field;
+    }),
   );
   // Parse every path now: a typo fails here, not inside `process`.
   parseDeprecatedPaths(input.version, deprecated);

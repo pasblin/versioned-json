@@ -442,6 +442,11 @@ export const buildPlan = <V extends Version, TLatest>(
   // Deprecated paths are parsed now (hand-built schemas bypass defineSchema),
   // so an invalid path never surfaces inside `process`.
   for (const schema of schemaByVersion.values()) {
+    if (!Array.isArray(schema.deprecated)) {
+      throw new InvalidRegistryError(
+        `Schema version ${String(schema.version)} must declare "deprecated" as an array.`,
+      );
+    }
     parseDeprecatedPaths(schema.version, schema.deprecated);
   }
 
@@ -658,11 +663,17 @@ const appendAll = <T>(target: T[], items: readonly T[]): void => {
 /**
  * Runs a validator and guarantees the contract {@link ProcessErr.errors}
  * promises: a failure always carries at least one issue. A validator that
- * answers `ok: false` with no errors gets one synthesized issue.
+ * answers `ok: false` with no errors gets one synthesized issue. A validator
+ * written in JavaScript may omit `errors` or `warnings`; both count as empty.
  */
 const validateWith = <T>(validator: ValidatorAdapter<T>, input: unknown): ValidationResult<T> => {
   const result = validator.validate(input);
-  if (result.ok || result.errors.length > 0) return result;
+  const loose = result as Partial<Record<'errors' | 'warnings', readonly ValidationIssue[]>>;
+  const warnings = loose.warnings ?? [];
+  if (result.ok) return loose.warnings === undefined ? { ...result, warnings } : result;
+  if (loose.errors !== undefined && loose.errors.length > 0) {
+    return loose.warnings === undefined ? { ...result, warnings } : result;
+  }
   return {
     ok: false,
     errors: [
@@ -672,7 +683,7 @@ const validateWith = <T>(validator: ValidatorAdapter<T>, input: unknown): Valida
         'Validator returned ok: false without any issues.',
       ),
     ],
-    warnings: result.warnings,
+    warnings,
   };
 };
 
@@ -918,13 +929,15 @@ export const toThrowable = <V extends Version, TLatest>(
   const options = { issues: result.errors, warnings: result.warnings, meta: result.meta };
   const first = result.errors[0];
   const detected = result.meta.detectedVersion;
-  switch (first?.code) {
+  // Version detection and gating issues carry no `stage`; a validator issue
+  // that happens to reuse a version code is a plain validation failure.
+  switch (first?.stage === undefined ? first?.code : undefined) {
     case ErrorCode.MissingVersion:
       return new MissingVersionError(plan.versionField, options);
     case ErrorCode.UnknownVersion:
       // Unsupported raw values carry no `detectedVersion`; surface the
       // (JSON-safe) raw value instead.
-      return new UnknownVersionError(detected ?? (first.meta?.['rawValue'] as Version), options);
+      return new UnknownVersionError(detected ?? (first?.meta?.['rawValue'] as Version), options);
     case ErrorCode.FutureVersion:
       return new FutureVersionError(detected ?? plan.latestVersion, plan.latestVersion, options);
     case ErrorCode.UnsupportedLegacyVersion:
@@ -993,8 +1006,9 @@ export const createRegistry = <V extends Version, TLatest>(
 
 const stringifyCause = (cause: unknown): string => {
   if (cause instanceof Error) {
-    // VersionedJsonError extends Error, so one check covers both.
-    return truncate(`${cause.name}: ${cause.message}`);
+    // VersionedJsonError extends Error, so one check covers both. The text is
+    // kept whole: it is the only diagnostic a failed migration exposes.
+    return `${cause.name}: ${cause.message}`;
   }
   // User code may `throw` anything: a plain object, a bigint, a circular
   // structure, `undefined`. The renderer never throws and always returns a

@@ -86,6 +86,19 @@ export interface SchemaMigrationInput<VFrom extends Version, VTo extends Version
 }
 
 /**
+ * Reads the version of a schema endpoint. Anything else (a version, or a bad
+ * value from JavaScript such as `null`) passes through unchanged, so the
+ * registry reports it as an invalid endpoint instead of a `TypeError`.
+ */
+const versionOf = <V extends Version>(endpoint: V | Schema<V, unknown>): V => {
+  const value: unknown = endpoint;
+  if (typeof value === 'object' && value !== null && 'version' in value) {
+    return (value as Schema<V, unknown>).version;
+  }
+  return endpoint as V;
+};
+
+/**
  * Builds a frozen {@link Migration}.
  *
  * Using this helper instead of an object literal ensures the migration is
@@ -126,8 +139,8 @@ export function defineMigration<VFrom extends Version, VTo extends Version, TFro
 export function defineMigration<VFrom extends Version, VTo extends Version, TFrom, TTo>(
   input: SchemaMigrationInput<VFrom, VTo, TFrom, TTo> | MigrationInput<VFrom, VTo, TFrom, TTo>,
 ): Migration<VFrom, VTo, TFrom, TTo> {
-  const from = typeof input.from === 'object' ? input.from.version : input.from;
-  const to = typeof input.to === 'object' ? input.to.version : input.to;
+  const from = versionOf(input.from);
+  const to = versionOf(input.to);
   // Preserve `down` only when actually provided so that
   // exactOptionalPropertyTypes is respected.
   if (input.down === undefined) {

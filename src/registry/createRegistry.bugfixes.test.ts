@@ -526,3 +526,141 @@ describe('S2 – deprecated paths validated at build', () => {
     expect(result.warnings.map((w) => w.path)).toEqual(['items[0].x']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Independent verifier follow-ups (S7, S3, S6, S2, S12)
+// ---------------------------------------------------------------------------
+describe('verifier follow-ups', () => {
+  const v1 = defineSchema({ version: 1, validator: passThrough<unknown>() });
+  const v2 = defineSchema({ version: 2, validator: passThrough<unknown>() });
+
+  // S7: a non-version endpoint is an InvalidRegistryError on every entry path,
+  // including defineMigration (`typeof null === 'object'`).
+  it.each([
+    [{ from: null, to: 2 }, 'Migration endpoints must be valid versions; got from null to 2.'],
+    [{ from: 1, to: null }, 'Migration endpoints must be valid versions; got from 1 to null.'],
+    [{ from: {}, to: 2 }, 'Migration endpoints must be valid versions; got from {} to 2.'],
+  ])('S7: endpoint %j through defineMigration is an InvalidRegistryError', (endpoints, message) => {
+    const build = (): unknown =>
+      createRegistry({
+        schemas: [v1, v2],
+        migrations: [
+          defineMigration({
+            ...(endpoints as unknown as { from: 1; to: 2 }),
+            up: (doc: unknown) => doc,
+          }),
+        ],
+        latest: v2,
+      });
+    expect(build).toThrow(InvalidRegistryError);
+    expect(build).toThrow(message);
+  });
+
+  // The text of an Error thrown by `up` is the only diagnostic process()
+  // exposes for a failed migration: it is returned in full.
+  it('keeps the full Error text of a failed migration in meta.cause', () => {
+    const message = `Cannot migrate: ${'detail '.repeat(60)}`;
+    const registry = createRegistry({
+      schemas: [v1, v2],
+      migrations: [
+        defineMigration({
+          from: 1,
+          to: 2,
+          up: (): unknown => {
+            throw new Error(message);
+          },
+        }),
+      ],
+      latest: v2,
+    });
+    const result = registry.process({ version: 1 });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.errors[0]?.code).toBe(ErrorCode.MigrationFailed);
+    expect(result.errors[0]?.meta).toEqual({ from: 1, to: 2, cause: `Error: ${message}` });
+  });
+
+  // S6 from JavaScript: a validator may omit the arrays its type promises.
+  it('treats ok: false without an errors array as a failure without issues', () => {
+    const loose = defineSchema({
+      version: 1,
+      validator: { validate: () => ({ ok: false }) as unknown as ValidationResult<unknown> },
+    });
+    const registry = createRegistry({ schemas: [loose], migrations: [], latest: loose });
+    const result = registry.process({ version: 1 });
+    expect(result).toEqual({
+      ok: false,
+      errors: [
+        {
+          severity: 'error',
+          code: ErrorCode.ValidationFailed,
+          message: 'Validator returned ok: false without any issues.',
+          path: '',
+          stage: 'source',
+        },
+      ],
+      warnings: [],
+      meta: { detectedVersion: 1, targetVersion: 1 },
+    });
+  });
+
+  it('accepts ok: true without a warnings array', () => {
+    const loose = defineSchema({
+      version: 1,
+      validator: {
+        validate: (input: unknown) => ({ ok: true, data: input }) as ValidationResult<unknown>,
+      },
+    });
+    const registry = createRegistry({ schemas: [loose], migrations: [], latest: loose });
+    const result = registry.process({ version: 1 });
+    expect(result.ok).toBe(true);
+    expect(result.warnings).toEqual([]);
+  });
+
+  // S2 from JavaScript: malformed deprecation lists fail when defined.
+  it('rejects a hand-built schema without a deprecated array at createRegistry', () => {
+    const handBuilt = { version: 1, validator: passThrough<unknown>() } as unknown as typeof v1;
+    const build = (): unknown =>
+      createRegistry({ schemas: [handBuilt], migrations: [], latest: handBuilt });
+    expect(build).toThrow(InvalidRegistryError);
+    expect(build).toThrow('Schema version 1 must declare "deprecated" as an array.');
+  });
+
+  it.each([
+    [{ path: 42, sinceVersion: 1 }, '{"path":42,"sinceVersion":1}'],
+    [null, 'null'],
+  ])('rejects the deprecated entry %j when the schema is defined', (entry, rendered) => {
+    const define = (): unknown =>
+      defineSchema({
+        version: 1,
+        validator: passThrough<unknown>(),
+        deprecated: [entry as unknown as { path: string; sinceVersion: number }],
+      });
+    expect(define).toThrow(InvalidRegistryError);
+    expect(define).toThrow(
+      `Schema version 1 declares an invalid deprecated entry: ${rendered}; expected an object with a string "path".`,
+    );
+  });
+
+  // S12: the version subclasses describe version detection and gating only.
+  it('throws a plain ValidationFailedError for a validator issue that reuses a version code', () => {
+    const lying = defineSchema({
+      version: 1,
+      validator: fromValidateFn<unknown>(() => ({
+        ok: false,
+        errors: [{ severity: 'error', code: ErrorCode.MissingVersion, message: 'nope', path: 'a' }],
+        warnings: [],
+      })),
+    });
+    const registry = createRegistry({ schemas: [lying], migrations: [], latest: lying });
+    let thrown: unknown;
+    try {
+      registry.processOrThrow({ version: 1 });
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).name).toBe('ValidationFailedError');
+    expect((thrown as { code: string }).code).toBe(ErrorCode.ValidationFailed);
+  });
+});
