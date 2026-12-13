@@ -29,6 +29,7 @@
  * @packageDocumentation
  */
 
+import { isPlainObject } from '../core/guards.js';
 import { invariant } from '../core/invariant.js';
 
 /**
@@ -240,9 +241,6 @@ export interface PathHit {
   /** The value at that path. */
   readonly value: unknown;
 }
-
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
  * Walks `doc` following `segments`, expanding wildcards into every matching

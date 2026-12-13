@@ -50,8 +50,9 @@ export interface SchemaInput<V extends Version, T> {
 /**
  * Builds a frozen {@link Schema}.
  *
- * The result is structurally immutable (`Object.freeze` on both the wrapper
- * and the `deprecated` array) so it can safely be shared across registries
+ * The result is structurally immutable (`Object.freeze` on the wrapper,
+ * the `deprecated` array and every descriptor in it, each a copy of the
+ * caller's object) so it can safely be shared across registries
  * and threads (workers).
  *
  * @example
@@ -68,7 +69,12 @@ export interface SchemaInput<V extends Version, T> {
  * @public
  */
 export const defineSchema = <V extends Version, T>(input: SchemaInput<V, T>): Schema<V, T> => {
-  const deprecated = Object.freeze([...(input.deprecated ?? [])]);
+  // Each descriptor is copied and frozen: the walker caches parsed paths per
+  // descriptor reference, so a caller mutating its own object later must not
+  // be able to make that cache stale.
+  const deprecated = Object.freeze(
+    (input.deprecated ?? []).map((field): DeprecatedField => Object.freeze({ ...field })),
+  );
   return Object.freeze({
     version: input.version,
     validator: input.validator,

@@ -45,6 +45,28 @@ describe('defineSchema', () => {
     expect(schema.deprecated).toHaveLength(1);
   });
 
+  it('deep-freezes each deprecation descriptor and detaches it from the caller object', () => {
+    const original = { path: 'foo', sinceVersion: 2, reason: 'old' };
+    const schema = defineSchema({
+      version: 2,
+      validator: passingValidator,
+      deprecated: [original],
+    });
+    const [descriptor] = schema.deprecated;
+
+    expect(descriptor).toEqual({ path: 'foo', sinceVersion: 2, reason: 'old' });
+    expect(descriptor).not.toBe(original);
+    expect(Object.isFrozen(descriptor)).toBe(true);
+
+    // Mutating the caller's object afterwards cannot change what the walker
+    // (which caches parsed paths per descriptor) will see.
+    original.path = 'bar';
+    expect(schema.deprecated[0]?.path).toBe('foo');
+    expect(() => {
+      (descriptor as { path: string }).path = 'baz';
+    }).toThrow();
+  });
+
   it('keeps DEPRECATED_FIELD_CODE as a stable string constant', () => {
     expect(DEPRECATED_FIELD_CODE).toBe('DEPRECATED_FIELD');
   });

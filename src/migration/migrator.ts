@@ -14,19 +14,12 @@
  */
 
 import { InvalidRegistryError, MigrationFailedError, MigrationGapError } from '../core/errors.js';
-import type { Version } from '../core/types.js';
+import type { AppliedMigration, Version } from '../core/types.js';
 import type { VersionComparator } from '../core/versionComparator.js';
 
-/**
- * A single step that {@link Migrator.migrate | migrate} reports back to its
- * caller, so callers can build a trace for telemetry / debugging.
- *
- * @public
- */
-export interface AppliedMigration {
-  readonly from: Version;
-  readonly to: Version;
-}
+// Defined in core/types so `ProcessMeta` can reference it without a
+// core -> migration dependency; re-exported here for existing import paths.
+export type { AppliedMigration } from '../core/types.js';
 
 /**
  * Structural shape required by the migrator. Heterogeneous user-defined
@@ -85,7 +78,12 @@ export interface Migrator<V extends Version> {
   readonly hasFrom: (version: V) => boolean;
 }
 
-const indexByFrom = <V extends Version>(
+/**
+ * Indexes migrations by their `from` version, rejecting duplicates.
+ *
+ * @internal
+ */
+export const indexByFrom = <V extends Version>(
   migrations: readonly AnyMigration<V>[],
 ): ReadonlyMap<V, AnyMigration<V>> => {
   const map = new Map<V, AnyMigration<V>>();

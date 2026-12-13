@@ -37,12 +37,24 @@ import {
   MigrationFailedError,
   MigrationGapError,
   ValidationFailedError,
-  VersionedJsonError,
 } from '../core/errors.js';
+import { isPlainObject } from '../core/guards.js';
 import { invariant } from '../core/invariant.js';
-import type { ProcessResult, ValidationIssue, ValidationStage, Version } from '../core/types.js';
+import type {
+  AppliedMigration,
+  ProcessErr,
+  ProcessResult,
+  ValidationIssue,
+  ValidationStage,
+  Version,
+} from '../core/types.js';
 import { integerVersionComparator, type VersionComparator } from '../core/versionComparator.js';
-import { createMigrator, type AnyMigration, type AppliedMigration } from '../migration/migrator.js';
+import {
+  createMigrator,
+  indexByFrom,
+  type AnyMigration,
+  type Migrator,
+} from '../migration/migrator.js';
 import { collectDeprecationWarnings } from '../schema/deprecationWalker.js';
 import type { Schema } from '../schema/schema.js';
 
@@ -233,8 +245,17 @@ const withStage = (
   stage: ValidationStage,
 ): readonly ValidationIssue[] => issues.map((i) => ({ ...i, stage }));
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * Builds the failed branch of a {@link ProcessResult}. Every failure exit of
+ * the pipeline goes through here so the `ProcessErr` shape lives in one place.
+ *
+ * @internal
+ */
+export const failure = (
+  errors: readonly ValidationIssue[],
+  warnings: readonly ValidationIssue[],
+  meta: ProcessErr['meta'],
+): ProcessErr => ({ ok: false, errors, warnings, meta });
 
 const sortVersions = <V extends Version>(
   versions: readonly V[],
@@ -262,24 +283,39 @@ const assertContiguousChain = <V extends Version>(
 };
 
 /**
- * Builds a {@link Registry}.
+ * Everything {@link createRegistry} derives from its configuration once, at
+ * build time. The per-document steps ({@link detectVersion},
+ * {@link gateVersion}, {@link runPipeline}) read only from this plan.
  *
- * @throws {@link InvalidRegistryError}
- *   When schemas or migrations are misconfigured (duplicate versions,
- *   `latest` not registered, `minSupportedVersion` out of range, etc.).
- * @throws {@link MigrationGapError}
- *   When the contiguous chain from `minSupportedVersion` to `latest.version`
- *   has a missing step.
- *
- * @public
+ * @internal
  */
-export const createRegistry = <V extends Version, TLatest>(
+export interface RegistryPlan<V extends Version, TLatest> {
+  readonly comparator: VersionComparator<V>;
+  readonly versionField: string;
+  readonly strictSource: boolean;
+  readonly schemaByVersion: ReadonlyMap<V, AnySchema<V>>;
+  readonly latestSchema: Schema<V, TLatest>;
+  readonly latestVersion: V;
+  readonly minSupportedVersion: V;
+  readonly migrator: Migrator<V>;
+  readonly resolveVersion: RegistryConfig<V, TLatest>['resolveVersion'];
+  readonly assumeVersion: V | undefined;
+  readonly onMigration: RegistryConfig<V, TLatest>['onMigration'];
+  readonly onDeprecation: RegistryConfig<V, TLatest>['onDeprecation'];
+}
+
+/**
+ * Validates `config` and derives the {@link RegistryPlan}. Every
+ * misconfiguration throws here, in a fixed order, so bugs surface at module
+ * load rather than when a document arrives.
+ *
+ * @internal
+ */
+export const buildPlan = <V extends Version, TLatest>(
   config: RegistryConfig<V, TLatest>,
-): Registry<V, TLatest> => {
+): RegistryPlan<V, TLatest> => {
   const comparator =
     config.comparator ?? (integerVersionComparator as unknown as VersionComparator<V>);
-  const versionField = config.versionField ?? DEFAULT_VERSION_FIELD;
-  const strictSource = config.strictSource ?? true;
 
   if (config.schemas.length === 0) {
     throw new InvalidRegistryError('At least one schema must be registered.');
@@ -333,7 +369,8 @@ export const createRegistry = <V extends Version, TLatest>(
     );
   }
 
-  // Build the migrator (validates per-migration invariants).
+  // Build the migrator (validates per-migration invariants, including
+  // duplicate `from` values).
   const migrator = createMigrator({
     migrations: config.migrations,
     comparator,
@@ -344,11 +381,7 @@ export const createRegistry = <V extends Version, TLatest>(
     (v) =>
       comparator.compare(v, minSupportedVersion) >= 0 && comparator.compare(v, latestVersion) <= 0,
   );
-  const migrationByFrom = new Map<V, AnyMigration<V>>();
-  for (const m of config.migrations) {
-    migrationByFrom.set(m.from, m);
-  }
-  assertContiguousChain(contiguousWindow, migrationByFrom, comparator);
+  assertContiguousChain(contiguousWindow, indexByFrom(config.migrations), comparator);
 
   if (config.assumeVersion !== undefined && !comparator.isVersion(config.assumeVersion)) {
     throw new InvalidRegistryError(
@@ -356,288 +389,342 @@ export const createRegistry = <V extends Version, TLatest>(
     );
   }
 
-  const latestSchema = config.latest;
+  return {
+    comparator,
+    versionField: config.versionField ?? DEFAULT_VERSION_FIELD,
+    strictSource: config.strictSource ?? true,
+    schemaByVersion,
+    latestSchema: config.latest,
+    latestVersion,
+    minSupportedVersion,
+    migrator,
+    resolveVersion: config.resolveVersion,
+    assumeVersion: config.assumeVersion,
+    onMigration: config.onMigration,
+    onDeprecation: config.onDeprecation,
+  };
+};
 
-  const readVersion = (
-    input: unknown,
-  ):
-    | { readonly ok: true; readonly version: V }
-    | { readonly ok: false; readonly issue: ValidationIssue } => {
-    // Strategy 1: user-supplied resolveVersion takes precedence.
-    if (config.resolveVersion !== undefined) {
-      const resolved = config.resolveVersion(input);
-      if (resolved === undefined) {
-        if (config.assumeVersion !== undefined) {
-          return { ok: true, version: config.assumeVersion };
-        }
-        return {
-          ok: false,
-          issue: issue(
-            'error',
-            ErrorCode.MissingVersion,
-            'resolveVersion returned undefined and no assumeVersion is configured.',
-          ),
-        };
-      }
-      if (!comparator.isVersion(resolved)) {
-        return {
-          ok: false,
-          issue: issue(
-            'error',
-            ErrorCode.UnknownVersion,
-            `resolveVersion returned an unsupported value: ${JSON.stringify(resolved)}.`,
-            { rawValue: resolved },
-          ),
-        };
-      }
-      return { ok: true, version: resolved };
-    }
+type Detection<V extends Version> =
+  | { readonly ok: true; readonly version: V }
+  | { readonly ok: false; readonly issue: ValidationIssue };
 
-    // Strategy 2: read the configured (or default) version field on the root.
-    if (!isPlainObject(input)) {
-      if (config.assumeVersion !== undefined) {
-        return { ok: true, version: config.assumeVersion };
+/**
+ * Detects the version of a raw `input`: `resolveVersion` when configured,
+ * else the root `versionField`; `assumeVersion` fills in when nothing is
+ * found.
+ *
+ * @internal
+ */
+export const detectVersion = <V extends Version, TLatest>(
+  plan: RegistryPlan<V, TLatest>,
+  input: unknown,
+): Detection<V> => {
+  const { comparator, versionField, assumeVersion } = plan;
+
+  // Strategy 1: user-supplied resolveVersion takes precedence.
+  if (plan.resolveVersion !== undefined) {
+    const resolved = plan.resolveVersion(input);
+    if (resolved === undefined) {
+      if (assumeVersion !== undefined) {
+        return { ok: true, version: assumeVersion };
       }
       return {
         ok: false,
         issue: issue(
           'error',
           ErrorCode.MissingVersion,
-          'Input is not a plain object; cannot read the version field.',
+          'resolveVersion returned undefined and no assumeVersion is configured.',
         ),
       };
     }
-    const raw = input[versionField];
-    if (raw === undefined) {
-      if (config.assumeVersion !== undefined) {
-        return { ok: true, version: config.assumeVersion };
-      }
-      return {
-        ok: false,
-        issue: issue(
-          'error',
-          ErrorCode.MissingVersion,
-          `Missing required version field "${versionField}".`,
-          { versionField },
-        ),
-      };
-    }
-    if (!comparator.isVersion(raw)) {
+    if (!comparator.isVersion(resolved)) {
       return {
         ok: false,
         issue: issue(
           'error',
           ErrorCode.UnknownVersion,
-          `Field "${versionField}" carries an unsupported value: ${JSON.stringify(raw)}.`,
-          { versionField, rawValue: raw },
+          `resolveVersion returned an unsupported value: ${JSON.stringify(resolved)}.`,
+          { rawValue: resolved },
         ),
       };
     }
-    return { ok: true, version: raw };
-  };
+    return { ok: true, version: resolved };
+  }
 
-  const gateVersion = (
-    detected: V,
-  ): { readonly ok: true } | { readonly ok: false; readonly issue: ValidationIssue } => {
-    if (comparator.compare(detected, latestVersion) > 0) {
-      return {
-        ok: false,
-        issue: issue(
-          'error',
-          ErrorCode.FutureVersion,
-          `Detected version ${String(detected)} is newer than the latest supported version ${String(latestVersion)}.`,
-          { detectedVersion: detected, latestVersion },
-        ),
-      };
+  // Strategy 2: read the configured (or default) version field on the root.
+  if (!isPlainObject(input)) {
+    if (assumeVersion !== undefined) {
+      return { ok: true, version: assumeVersion };
     }
-    if (comparator.compare(detected, minSupportedVersion) < 0) {
-      return {
-        ok: false,
-        issue: issue(
-          'error',
-          ErrorCode.UnsupportedLegacyVersion,
-          `Detected version ${String(detected)} has been retired; minimum supported version is ${String(minSupportedVersion)}.`,
-          { detectedVersion: detected, minSupportedVersion },
-        ),
-      };
-    }
-    if (!schemaByVersion.has(detected)) {
-      return {
-        ok: false,
-        issue: issue(
-          'error',
-          ErrorCode.UnknownVersion,
-          `Detected version ${String(detected)} is not registered.`,
-          { detectedVersion: detected },
-        ),
-      };
-    }
-    return { ok: true };
-  };
-
-  const process = (input: unknown): ProcessResult<TLatest> => {
-    const warnings: ValidationIssue[] = [];
-
-    const versionRead = readVersion(input);
-    if (!versionRead.ok) {
-      return {
-        ok: false,
-        errors: [versionRead.issue],
-        warnings,
-        meta: {},
-      };
-    }
-    const detectedVersion = versionRead.version;
-
-    const gate = gateVersion(detectedVersion);
-    if (!gate.ok) {
-      return {
-        ok: false,
-        errors: [gate.issue],
-        warnings,
-        meta: { detectedVersion },
-      };
-    }
-
-    let currentDoc: unknown = input;
-
-    // gateVersion() already ensured detectedVersion is registered.
-    const sourceSchema = invariant(
-      schemaByVersion.get(detectedVersion),
-      `schemaByVersion.get(${String(detectedVersion)}) after gating`,
-    );
-    const isSourceLatest = comparator.compare(detectedVersion, latestVersion) === 0;
-
-    if (strictSource) {
-      const sourceResult = sourceSchema.validator.validate(input);
-      warnings.push(...withStage(sourceResult.warnings, 'source'));
-      if (!sourceResult.ok) {
-        return {
-          ok: false,
-          errors: withStage(sourceResult.errors, 'source'),
-          warnings,
-          meta: { detectedVersion, targetVersion: latestVersion },
-        };
-      }
-      currentDoc = sourceResult.data;
-    }
-
-    // Walk source-version deprecations on the source document so that fields
-    // declared deprecated in the source schema produce a warning even when the
-    // forward migration removes or renames them before they reach the latest
-    // shape. Skipped when source === latest because the post-migration walk
-    // below covers that case (and avoids emitting duplicate warnings).
-    if (!isSourceLatest && sourceSchema.deprecated.length > 0) {
-      const sourceDeprecationWarnings = collectDeprecationWarnings(
-        currentDoc,
-        sourceSchema.deprecated,
-      );
-      warnings.push(...sourceDeprecationWarnings);
-      if (config.onDeprecation !== undefined) {
-        for (const w of sourceDeprecationWarnings) {
-          config.onDeprecation(w);
-        }
-      }
-    }
-
-    let migrated;
-    try {
-      migrated = migrator.migrate(currentDoc, detectedVersion, latestVersion);
-    } catch (e) {
-      if (e instanceof MigrationFailedError) {
-        return {
-          ok: false,
-          errors: [
-            issue('error', ErrorCode.MigrationFailed, e.message, {
-              from: e.from,
-              to: e.to,
-              cause: stringifyCause(e.cause),
-            }),
-          ],
-          warnings,
-          meta: { detectedVersion, targetVersion: latestVersion },
-        };
-      }
-      // Defensive: MigrationGapError can only fire from `migrator.migrate`
-      // when the chain is incomplete, but `assertContiguousChain` above
-      // ruled that out at build time. Any other exception is a programmer
-      // bug. Re-throw so it surfaces loudly. Intentionally NOT covered by
-      // tests — exercising this branch would require constructing a
-      // self-inconsistent registry, which the same checks forbid.
-      throw e;
-    }
-
-    // When at least one migration ran, the document being validated is the
-    // chain's output, not the caller's input: a failure there means a
-    // migration under-delivered, and the issues are staged accordingly.
-    const latestStage: ValidationStage = migrated.applied.length > 0 ? 'migrated' : 'source';
-
-    const latestResult = latestSchema.validator.validate(migrated.data);
-    warnings.push(...withStage(latestResult.warnings, latestStage));
-    if (!latestResult.ok) {
-      const staged = withStage(latestResult.errors, latestStage);
-      const errors =
-        latestStage === 'migrated'
-          ? [
-              {
-                severity: 'error' as const,
-                code: ErrorCode.MigrationOutputInvalid,
-                message:
-                  `Migrated output (${String(detectedVersion)} → ${String(latestVersion)}) ` +
-                  'failed validation against the latest schema; the migration chain must ' +
-                  'normalize the reported fields — fix the migration, not the input document.',
-                path: '',
-                stage: 'migrated' as const,
-                meta: Object.freeze({
-                  detectedVersion,
-                  targetVersion: latestVersion,
-                  appliedMigrations: migrated.applied,
-                }),
-              },
-              ...staged,
-            ]
-          : staged;
-      return {
-        ok: false,
-        errors,
-        warnings,
-        meta: {
-          detectedVersion,
-          targetVersion: latestVersion,
-          appliedMigrations: migrated.applied,
-        },
-      };
-    }
-
-    // Migration succeeded and the latest document is structurally valid.
-    // Notify observers, in pipeline order, before reporting deprecations.
-    if (config.onMigration !== undefined) {
-      for (const step of migrated.applied) {
-        config.onMigration(step);
-      }
-    }
-
-    const deprecationWarnings = collectDeprecationWarnings(
-      latestResult.data,
-      latestSchema.deprecated,
-    );
-    warnings.push(...deprecationWarnings);
-    if (config.onDeprecation !== undefined) {
-      for (const w of deprecationWarnings) {
-        config.onDeprecation(w);
-      }
-    }
-
     return {
-      ok: true,
-      data: latestResult.data,
-      warnings,
-      meta: {
+      ok: false,
+      issue: issue(
+        'error',
+        ErrorCode.MissingVersion,
+        'Input is not a plain object; cannot read the version field.',
+      ),
+    };
+  }
+  const raw = input[versionField];
+  if (raw === undefined) {
+    if (assumeVersion !== undefined) {
+      return { ok: true, version: assumeVersion };
+    }
+    return {
+      ok: false,
+      issue: issue(
+        'error',
+        ErrorCode.MissingVersion,
+        `Missing required version field "${versionField}".`,
+        { versionField },
+      ),
+    };
+  }
+  if (!comparator.isVersion(raw)) {
+    return {
+      ok: false,
+      issue: issue(
+        'error',
+        ErrorCode.UnknownVersion,
+        `Field "${versionField}" carries an unsupported value: ${JSON.stringify(raw)}.`,
+        { versionField, rawValue: raw },
+      ),
+    };
+  }
+  return { ok: true, version: raw };
+};
+
+/**
+ * Checks a detected version against `latest`, `minSupportedVersion` and the
+ * registered schemas.
+ *
+ * @internal
+ */
+export const gateVersion = <V extends Version, TLatest>(
+  plan: RegistryPlan<V, TLatest>,
+  detected: V,
+): { readonly ok: true } | { readonly ok: false; readonly issue: ValidationIssue } => {
+  const { comparator, latestVersion, minSupportedVersion } = plan;
+  if (comparator.compare(detected, latestVersion) > 0) {
+    return {
+      ok: false,
+      issue: issue(
+        'error',
+        ErrorCode.FutureVersion,
+        `Detected version ${String(detected)} is newer than the latest supported version ${String(latestVersion)}.`,
+        { detectedVersion: detected, latestVersion },
+      ),
+    };
+  }
+  if (comparator.compare(detected, minSupportedVersion) < 0) {
+    return {
+      ok: false,
+      issue: issue(
+        'error',
+        ErrorCode.UnsupportedLegacyVersion,
+        `Detected version ${String(detected)} has been retired; minimum supported version is ${String(minSupportedVersion)}.`,
+        { detectedVersion: detected, minSupportedVersion },
+      ),
+    };
+  }
+  if (!plan.schemaByVersion.has(detected)) {
+    return {
+      ok: false,
+      issue: issue(
+        'error',
+        ErrorCode.UnknownVersion,
+        `Detected version ${String(detected)} is not registered.`,
+        { detectedVersion: detected },
+      ),
+    };
+  }
+  return { ok: true };
+};
+
+/**
+ * Collects the deprecation warnings of `deprecated` on `doc`, appends them to
+ * `warnings` and fires `onDeprecation` once per warning.
+ */
+const reportDeprecations = (
+  doc: unknown,
+  deprecated: Schema<Version, unknown>['deprecated'],
+  warnings: ValidationIssue[],
+  onDeprecation: ((issue: ValidationIssue) => void) | undefined,
+): void => {
+  const found = collectDeprecationWarnings(doc, deprecated);
+  for (const w of found) {
+    warnings.push(w);
+  }
+  if (onDeprecation !== undefined) {
+    for (const w of found) {
+      onDeprecation(w);
+    }
+  }
+};
+
+/**
+ * Runs the document pipeline (see the module docs) for an input whose
+ * version was already detected and gated.
+ *
+ * @internal
+ */
+export const runPipeline = <V extends Version, TLatest>(
+  plan: RegistryPlan<V, TLatest>,
+  input: unknown,
+  detectedVersion: V,
+): ProcessResult<TLatest> => {
+  const { comparator, latestVersion, latestSchema } = plan;
+  const warnings: ValidationIssue[] = [];
+  let currentDoc: unknown = input;
+
+  // gateVersion() already ensured detectedVersion is registered.
+  const sourceSchema = invariant(
+    plan.schemaByVersion.get(detectedVersion),
+    `schemaByVersion.get(${String(detectedVersion)}) after gating`,
+  );
+  const isSourceLatest = comparator.compare(detectedVersion, latestVersion) === 0;
+
+  if (plan.strictSource) {
+    const sourceResult = sourceSchema.validator.validate(input);
+    for (const w of withStage(sourceResult.warnings, 'source')) {
+      warnings.push(w);
+    }
+    if (!sourceResult.ok) {
+      return failure(withStage(sourceResult.errors, 'source'), warnings, {
         detectedVersion,
         targetVersion: latestVersion,
-        appliedMigrations: migrated.applied,
-      },
-    };
+      });
+    }
+    currentDoc = sourceResult.data;
+  }
+
+  // Walk source-version deprecations on the source document so that fields
+  // declared deprecated in the source schema produce a warning even when the
+  // forward migration removes or renames them before they reach the latest
+  // shape. Skipped when source === latest because the post-migration walk
+  // below covers that case (and avoids emitting duplicate warnings).
+  if (!isSourceLatest && sourceSchema.deprecated.length > 0) {
+    reportDeprecations(currentDoc, sourceSchema.deprecated, warnings, plan.onDeprecation);
+  }
+
+  let migrated;
+  try {
+    migrated = plan.migrator.migrate(currentDoc, detectedVersion, latestVersion);
+  } catch (e) {
+    if (e instanceof MigrationFailedError) {
+      return failure(
+        [
+          issue('error', ErrorCode.MigrationFailed, e.message, {
+            from: e.from,
+            to: e.to,
+            cause: stringifyCause(e.cause),
+          }),
+        ],
+        warnings,
+        { detectedVersion, targetVersion: latestVersion },
+      );
+    }
+    // Defensive: MigrationGapError can only fire from `migrator.migrate`
+    // when the chain is incomplete, but `assertContiguousChain` at build
+    // time ruled that out. Any other exception is a programmer bug.
+    // Re-throw so it surfaces loudly. Intentionally NOT covered by
+    // tests — exercising this branch would require constructing a
+    // self-inconsistent registry, which the same checks forbid.
+    throw e;
+  }
+
+  // When at least one migration ran, the document being validated is the
+  // chain's output, not the caller's input: a failure there means a
+  // migration under-delivered, and the issues are staged accordingly.
+  const latestStage: ValidationStage = migrated.applied.length > 0 ? 'migrated' : 'source';
+
+  const latestResult = latestSchema.validator.validate(migrated.data);
+  for (const w of withStage(latestResult.warnings, latestStage)) {
+    warnings.push(w);
+  }
+  if (!latestResult.ok) {
+    const staged = withStage(latestResult.errors, latestStage);
+    const errors =
+      latestStage === 'migrated'
+        ? [
+            {
+              severity: 'error' as const,
+              code: ErrorCode.MigrationOutputInvalid,
+              message:
+                `Migrated output (${String(detectedVersion)} → ${String(latestVersion)}) ` +
+                'failed validation against the latest schema; the migration chain must ' +
+                'normalize the reported fields — fix the migration, not the input document.',
+              path: '',
+              stage: 'migrated' as const,
+              meta: Object.freeze({
+                detectedVersion,
+                targetVersion: latestVersion,
+                appliedMigrations: migrated.applied,
+              }),
+            },
+            ...staged,
+          ]
+        : staged;
+    return failure(errors, warnings, {
+      detectedVersion,
+      targetVersion: latestVersion,
+      appliedMigrations: migrated.applied,
+    });
+  }
+
+  // Migration succeeded and the latest document is structurally valid.
+  // Notify observers, in pipeline order, before reporting deprecations.
+  if (plan.onMigration !== undefined) {
+    for (const step of migrated.applied) {
+      plan.onMigration(step);
+    }
+  }
+
+  reportDeprecations(latestResult.data, latestSchema.deprecated, warnings, plan.onDeprecation);
+
+  return {
+    ok: true,
+    data: latestResult.data,
+    warnings,
+    meta: {
+      detectedVersion,
+      targetVersion: latestVersion,
+      appliedMigrations: migrated.applied,
+    },
+  };
+};
+
+/**
+ * Builds a {@link Registry}.
+ *
+ * @throws {@link InvalidRegistryError}
+ *   When schemas or migrations are misconfigured (duplicate versions,
+ *   `latest` not registered, `minSupportedVersion` out of range, etc.).
+ * @throws {@link MigrationGapError}
+ *   When the contiguous chain from `minSupportedVersion` to `latest.version`
+ *   has a missing step.
+ *
+ * @public
+ */
+export const createRegistry = <V extends Version, TLatest>(
+  config: RegistryConfig<V, TLatest>,
+): Registry<V, TLatest> => {
+  const plan = buildPlan(config);
+
+  const process = (input: unknown): ProcessResult<TLatest> => {
+    const detection = detectVersion(plan, input);
+    if (!detection.ok) {
+      return failure([detection.issue], [], {});
+    }
+    const detectedVersion = detection.version;
+
+    const gate = gateVersion(plan, detectedVersion);
+    if (!gate.ok) {
+      return failure([gate.issue], [], { detectedVersion });
+    }
+
+    return runPipeline(plan, input, detectedVersion);
   };
 
   const processOrThrow = (input: unknown): TLatest => {
@@ -647,17 +734,18 @@ export const createRegistry = <V extends Version, TLatest>(
   };
 
   return Object.freeze({
-    latest: latestVersion,
-    minSupportedVersion,
-    versionField,
-    comparator,
+    latest: plan.latestVersion,
+    minSupportedVersion: plan.minSupportedVersion,
+    versionField: plan.versionField,
+    comparator: plan.comparator,
     process,
     processOrThrow,
   });
 };
 
 const stringifyCause = (cause: unknown): string => {
-  if (cause instanceof VersionedJsonError || cause instanceof Error) {
+  if (cause instanceof Error) {
+    // VersionedJsonError extends Error, so one check covers both.
     return `${cause.name}: ${cause.message}`;
   }
   // Defensive: migrations conventionally throw Error subclasses (the path

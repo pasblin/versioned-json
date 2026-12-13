@@ -74,6 +74,16 @@ export interface ValidationIssue {
 }
 
 /**
+ * A single migration step reported back to callers (telemetry, debugging).
+ *
+ * @public
+ */
+export interface AppliedMigration {
+  readonly from: Version;
+  readonly to: Version;
+}
+
+/**
  * Metadata produced by {@link Registry.process | a registry run}.
  *
  * Exposed so callers can build telemetry without re-deriving the data.
@@ -90,10 +100,7 @@ export interface ProcessMeta {
    *
    * Empty array means the document was already at the target version.
    */
-  readonly appliedMigrations: readonly {
-    readonly from: Version;
-    readonly to: Version;
-  }[];
+  readonly appliedMigrations: readonly AppliedMigration[];
 }
 
 /**

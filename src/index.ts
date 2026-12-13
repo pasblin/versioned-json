@@ -8,6 +8,7 @@
  */
 
 export type {
+  AppliedMigration,
   IssueSeverity,
   ProcessErr,
   ProcessMeta,
@@ -53,12 +54,7 @@ export type { PathSegment } from './schema/path.js';
 export { defineMigration } from './migration/migration.js';
 export type { Migration, MigrationInput } from './migration/migration.js';
 export { createMigrator } from './migration/migrator.js';
-export type {
-  AnyMigration,
-  AppliedMigration,
-  Migrator,
-  MigratorOptions,
-} from './migration/migrator.js';
+export type { AnyMigration, Migrator, MigratorOptions } from './migration/migrator.js';
 
 export { createRegistry } from './registry/createRegistry.js';
 export type { AnySchema, Registry, RegistryConfig } from './registry/createRegistry.js';
