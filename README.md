@@ -171,19 +171,19 @@ if (!result.ok) {
 cover the simplest case (`{ version: 1 }` at the top of every document); the
 rest are essential for real adoption.
 
-| Option                | Type                               | Default             | When to use                                                                  |
-| --------------------- | ---------------------------------- | ------------------- | ---------------------------------------------------------------------------- |
-| `schemas`             | `Schema[]`                         | —                   | Required. Every historical version, in any order.                            |
-| `migrations`          | `Migration[]`                      | —                   | Required. One per `v(n) → v(n+1)` step.                                      |
-| `latest`              | `Schema<V, TLatest>`               | —                   | Required. Pinpoints the latest schema and lets TS infer the output type.     |
-| `versionField`        | `string`                           | `'version'`         | Override when the version key is not the root `version` field.               |
-| `resolveVersion`      | `(input) => V \| undefined`        | _none_              | Pluggable detection strategy when the version is not at the root.            |
-| `comparator`          | `VersionComparator<V>`             | `integerVersion…`   | Use `lexicographicVersionComparator` for string versions like `'1.0.2'`.     |
-| `minSupportedVersion` | `V`                                | smallest registered | Soft-retire old versions; documents below this bound are rejected.           |
-| `assumeVersion`       | `V`                                | _none_              | Treat documents missing the version field as this version (legacy adoption). |
-| `strictSource`        | `boolean`                          | `true`              | When `false`, skip validation against the source schema before migrating.    |
-| `onMigration`         | `(step: AppliedMigration) => void` | _none_              | Observability hook fired once per applied migration step.                    |
-| `onDeprecation`       | `(issue: ValidationIssue) => void` | _none_              | Observability hook fired once per deprecation warning emitted.               |
+| Option                | Type                               | Default             | When to use                                                                                          |
+| --------------------- | ---------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------- |
+| `schemas`             | `Schema[]`                         | —                   | Required. Every historical version, in any order.                                                    |
+| `migrations`          | `Migration[]`                      | —                   | Required. One per `v(n) → v(n+1)` step.                                                              |
+| `latest`              | `Schema<V, TLatest>`               | —                   | Required. Pinpoints the latest schema and lets TS infer the output type.                             |
+| `versionField`        | `string`                           | `'version'`         | Override when the version key is not the root `version` field.                                       |
+| `resolveVersion`      | `(input) => V \| undefined`        | _none_              | Pluggable detection strategy when the version is not at the root.                                    |
+| `comparator`          | `VersionComparator<V>`             | `integerVersion…`   | `lexicographicVersionComparator` for strings that sort as text (e.g. `'2024-01'`); it is not semver. |
+| `minSupportedVersion` | `V`                                | smallest registered | Soft-retire old versions; documents below this bound are rejected.                                   |
+| `assumeVersion`       | `V`                                | _none_              | Treat documents missing the version field as this version (legacy adoption).                         |
+| `strictSource`        | `boolean`                          | `true`              | When `false`, skip validation against the source schema before migrating.                            |
+| `onMigration`         | `(step: AppliedMigration) => void` | _none_              | Observability hook fired once per applied migration step.                                            |
+| `onDeprecation`       | `(issue: ValidationIssue) => void` | _none_              | Observability hook fired once per deprecation warning emitted.                                       |
 
 ### Adopting on existing data (no version field yet)
 
@@ -195,8 +195,9 @@ bearable:
   domain keys (e.g. `'_schemaVersion'` to avoid clashing with a business
   `'version'` string already in use).
 - **`assumeVersion`** tells the registry what to do when the field is missing.
-  Set it to the current latest so legacy documents pass through unchanged;
-  every new export writes the field explicitly going forward.
+  Set it to the version that was latest when you adopted the version field:
+  every unmarked document predates the field, so it belongs to that era.
+  Every new export writes the field explicitly going forward.
 
 ```ts
 export const registry = createRegistry({
@@ -209,9 +210,11 @@ export const registry = createRegistry({
 });
 ```
 
-Bump `assumeVersion` every time you raise `latest`. New exports must always
-write the field explicitly; `assumeVersion` is only a safety net for data
-that predates the field. The write side is a one-liner on top of the
+Never bump `assumeVersion` when you raise `latest`: unmarked documents stay in
+the era in which the field was adopted, and bumping it would make the
+registry treat them as newer than they are and skip the migrations they need.
+New exports must always write the field explicitly; `assumeVersion` is only a
+safety net for data that predates the field. The write side is a one-liner on top of the
 document:
 
 ```ts
@@ -249,8 +252,8 @@ createRegistry({
 });
 ```
 
-Unlike `assumeVersion` — which must be bumped on every release — the
-sniffing resolver is **maintenance-free forever**: it only distinguishes
+Like a constant `assumeVersion` (which is never bumped), the sniffing
+resolver is **maintenance-free forever**: it only distinguishes
 pre-marker eras, which are frozen history, because every document written
 after adoption carries the marker explicitly.
 
