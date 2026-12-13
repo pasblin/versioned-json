@@ -1,7 +1,0 @@
----
-'@pasblin/versioned-json': patch
----
-
-Fix the `@pasblin/versioned-json/zod` adapter. `zodAdapter`, `collectUndeclaredPaths` and `assertWriterExact` now take a structural `{ safeParse }` schema type (exported as `ZodLikeSchema`), so the schema OUTPUT type is inferred on zod 3 (`.default()` fields are defined, `.transform()` yields the transformed type, an explicit `zodAdapter<Out>(schema)` compiles), on the `zod/v4` subpath of zod 3.25, on zod 4 and on `zod/mini`. Issue paths now use the library's shared formatter (`[0]` for indices, `["a.b"]` for ambiguous keys), so a symbol path segment on zod 4 no longer throws. The issue code suffix is zod's own code and differs per major (`ZOD_invalid_literal` / `ZOD_invalid_enum_value` / `ZOD_invalid_string` on zod 3, `ZOD_invalid_value` / `ZOD_invalid_format` on zod 4); this is now documented and tested on both.
-
-Writer exactness no longer goes blind: it sees through zod 3 refinements (`.refine()`, `.superRefine()`), zod 3 `.brand()`, `z.lazy()` on both majors (recursive schemas and circular values are safe), zod 4 `nonoptional` and `prefault`, nested discriminated unions, and `zod/mini` schemas. A root schema that cannot be introspected (a tuple, an intersection, a `.transform()`/`.pipe()`, or an object without zod internals) now throws the new `UnsupportedSchemaError` instead of silently reporting an exact writer; nested opaque nodes still produce no findings. The documentation no longer claims that keys under `z.record(...)` produce no findings: undeclared keys inside record values are reported.
