@@ -110,5 +110,11 @@ jobs:
           echo "zod3 version: $version"
           test "$version" = "3.20.0"
 
+      # Vitest does not check types: typecheck the sources and tests (the
+      # type-level inference assertions included) against zod 3.20.0 too.
+      # The zod3/v4 tests are excluded: that subpath only exists from 3.25.
+      - name: Typecheck against zod 3.20.0
+        run: npx tsc --noEmit -p tsconfig.zod3-floor.json
+
       - name: Test zod adapter against zod 3.20.0
         run: npx vitest run src/adapters/zod --exclude "**/*.zod3v4.test.ts"

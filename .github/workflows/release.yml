@@ -33,17 +33,25 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # Gate the release on the same checks CI runs. The package is built exactly
-      # once, by the `prepublishOnly` script when `changeset publish` runs
-      # `npm publish`; nothing is built when the action only opens the version PR.
+      # Gate the release on the checks CI runs: typecheck, lint, tests with the
+      # coverage thresholds, and the packed-tarball smoke test. The smoke test
+      # needs `dist/`, so it builds here; `prepublishOnly` cleans and builds
+      # again when `changeset publish` runs `npm publish`, so the published
+      # tarball never reuses this build.
       - name: Typecheck
         run: npm run typecheck
 
       - name: Lint
         run: npm run lint
 
-      - name: Test
-        run: npm test
+      - name: Test with coverage thresholds
+        run: npm run test:coverage
+
+      - name: Build
+        run: npm run build
+
+      - name: Smoke test the packed tarball
+        run: npm run smoke
 
       - name: Create Release Pull Request or Publish to npm
         uses: changesets/action@v2
