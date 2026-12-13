@@ -195,9 +195,11 @@ export class MigrationGapError extends VersionedJsonError {
 }
 
 /**
- * Raised when a migration's `up` callback throws.
+ * Raised when a migration's `up` callback throws, or returns something the
+ * migrator cannot accept (a thenable: migrations must be synchronous).
  *
- * The original error is preserved via `cause`.
+ * The original error is preserved via `cause`. When the failure is not a
+ * plain throw, `options.reason` names it and becomes part of the message.
  *
  * @public
  */
@@ -205,10 +207,12 @@ export class MigrationFailedError extends VersionedJsonError {
   public readonly from: Version;
   public readonly to: Version;
 
-  public constructor(from: Version, to: Version, options?: { cause?: unknown }) {
+  public constructor(from: Version, to: Version, options?: { cause?: unknown; reason?: string }) {
     super(
       ErrorCode.MigrationFailed,
-      `Migration from version ${String(from)} to ${String(to)} threw an error.`,
+      options?.reason === undefined
+        ? `Migration from version ${String(from)} to ${String(to)} threw an error.`
+        : `Migration from version ${String(from)} to ${String(to)} failed: ${options.reason}`,
       options,
     );
     this.name = 'MigrationFailedError';

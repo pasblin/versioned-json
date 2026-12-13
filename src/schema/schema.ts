@@ -18,6 +18,7 @@ import type { Version } from '../core/types.js';
 import type { ValidatorAdapter } from '../validation/validatorAdapter.js';
 
 import type { DeprecatedField } from './deprecation.js';
+import { parseDeprecatedPaths } from './deprecationWalker.js';
 
 /**
  * Frozen, fully-resolved schema for a single document version.
@@ -66,6 +67,10 @@ export interface SchemaInput<V extends Version, T> {
  * });
  * ```
  *
+ * @throws {@link InvalidRegistryError}
+ *   When a `deprecated[].path` is outside the path grammar (the message
+ *   includes the {@link InvalidPathError} reason).
+ *
  * @public
  */
 export const defineSchema = <V extends Version, T>(input: SchemaInput<V, T>): Schema<V, T> => {
@@ -75,6 +80,8 @@ export const defineSchema = <V extends Version, T>(input: SchemaInput<V, T>): Sc
   const deprecated = Object.freeze(
     (input.deprecated ?? []).map((field): DeprecatedField => Object.freeze({ ...field })),
   );
+  // Parse every path now: a typo fails here, not inside `process`.
+  parseDeprecatedPaths(input.version, deprecated);
   return Object.freeze({
     version: input.version,
     validator: input.validator,

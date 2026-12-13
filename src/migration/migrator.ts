@@ -14,6 +14,7 @@
  */
 
 import { InvalidRegistryError, MigrationFailedError, MigrationGapError } from '../core/errors.js';
+import { renderValue } from '../core/render.js';
 import type { AppliedMigration, Version } from '../core/types.js';
 import type { VersionComparator } from '../core/versionComparator.js';
 
@@ -78,6 +79,11 @@ export interface Migrator<V extends Version> {
   readonly hasFrom: (version: V) => boolean;
 }
 
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+  (typeof value === 'object' || typeof value === 'function') &&
+  value !== null &&
+  typeof (value as { then?: unknown }).then === 'function';
+
 /**
  * Indexes migrations by their `from` version, rejecting duplicates.
  *
@@ -115,6 +121,13 @@ export const createMigrator = <V extends Version>(options: MigratorOptions<V>): 
   const { comparator, migrations } = options;
 
   for (const m of migrations) {
+    // Check endpoints first: comparators may throw a TypeError on values they
+    // do not accept, and a misconfigured migration is a registry error.
+    if (!comparator.isVersion(m.from) || !comparator.isVersion(m.to)) {
+      throw new InvalidRegistryError(
+        `Migration endpoints must be valid versions; got from ${renderValue(m.from)} to ${renderValue(m.to)}.`,
+      );
+    }
     if (comparator.compare(m.to, m.from) <= 0) {
       throw new InvalidRegistryError(
         `Migration from ${String(m.from)} to ${String(m.to)} does not move forward.`,
@@ -154,6 +167,13 @@ export const createMigrator = <V extends Version>(options: MigratorOptions<V>): 
         if (m === undefined) {
           throw new MigrationGapError(cursor, toVersion);
         }
+        if (comparator.compare(m.to, toVersion) > 0) {
+          // The step points beyond `toVersion` without stopping there. Treat
+          // as a gap, *before* running `up`, so callers get a deterministic
+          // error instead of side effects from a step whose output would be
+          // discarded.
+          throw new MigrationGapError(m.from, toVersion);
+        }
         // `up` accepts `never` on the type side (see AnyMigration); at the
         // call site we know `current` carries the validated shape produced
         // by the previous step, so we widen the parameter to `unknown` and
@@ -164,14 +184,16 @@ export const createMigrator = <V extends Version>(options: MigratorOptions<V>): 
         } catch (cause) {
           throw new MigrationFailedError(m.from, m.to, { cause });
         }
+        if (isThenable(current)) {
+          // Migrations are synchronous. Swallow a would-be unhandled
+          // rejection of a real Promise: the failure is reported below.
+          if (current instanceof Promise) current.catch(() => undefined);
+          throw new MigrationFailedError(m.from, m.to, {
+            reason: 'migrations must be synchronous, but `up` returned a thenable.',
+          });
+        }
         applied.push({ from: m.from, to: m.to });
         cursor = m.to;
-        if (comparator.compare(cursor, toVersion) > 0) {
-          // Overshot the target — the chain points beyond `toVersion` without
-          // stopping there. Treat as a gap so callers get a deterministic
-          // error instead of silently returning the wrong version.
-          throw new MigrationGapError(m.from, toVersion);
-        }
       }
     },
   };

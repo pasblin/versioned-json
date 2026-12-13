@@ -171,19 +171,40 @@ if (!result.ok) {
 cover the simplest case (`{ version: 1 }` at the top of every document); the
 rest are essential for real adoption.
 
-| Option                | Type                               | Default             | When to use                                                                                          |
-| --------------------- | ---------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------- |
-| `schemas`             | `Schema[]`                         | —                   | Required. Every historical version, in any order.                                                    |
-| `migrations`          | `Migration[]`                      | —                   | Required. One per `v(n) → v(n+1)` step.                                                              |
-| `latest`              | `Schema<V, TLatest>`               | —                   | Required. Pinpoints the latest schema and lets TS infer the output type.                             |
-| `versionField`        | `string`                           | `'version'`         | Override when the version key is not the root `version` field.                                       |
-| `resolveVersion`      | `(input) => V \| undefined`        | _none_              | Pluggable detection strategy when the version is not at the root.                                    |
-| `comparator`          | `VersionComparator<V>`             | `integerVersion…`   | `lexicographicVersionComparator` for strings that sort as text (e.g. `'2024-01'`); it is not semver. |
-| `minSupportedVersion` | `V`                                | smallest registered | Soft-retire old versions; documents below this bound are rejected.                                   |
-| `assumeVersion`       | `V`                                | _none_              | Treat documents missing the version field as this version (legacy adoption).                         |
-| `strictSource`        | `boolean`                          | `true`              | When `false`, skip validation against the source schema before migrating.                            |
-| `onMigration`         | `(step: AppliedMigration) => void` | _none_              | Observability hook fired once per applied migration step.                                            |
-| `onDeprecation`       | `(issue: ValidationIssue) => void` | _none_              | Observability hook fired once per deprecation warning emitted.                                       |
+| Option                | Type                               | Default             | When to use                                                                                                            |
+| --------------------- | ---------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `schemas`             | `Schema[]`                         | —                   | Required. Every historical version, in any order.                                                                      |
+| `migrations`          | `Migration[]`                      | —                   | Required. One per `v(n) → v(n+1)` step.                                                                                |
+| `latest`              | `Schema<V, TLatest>`               | —                   | Required. Pinpoints the latest schema and lets TS infer the output type.                                               |
+| `versionField`        | `string`                           | `'version'`         | Override when the version key is not the root `version` field.                                                         |
+| `resolveVersion`      | `(input) => V \| undefined`        | _none_              | Pluggable detection strategy when the version is not at the root.                                                      |
+| `comparator`          | `VersionComparator<V>`             | `integerVersion…`   | `lexicographicVersionComparator` for strings that sort as text (e.g. `'2024-01'`); it is not semver.                   |
+| `minSupportedVersion` | `V`                                | smallest registered | Soft-retire old versions; documents below this bound are rejected.                                                     |
+| `assumeVersion`       | `V`                                | _none_              | Treat documents missing the version field as this version (legacy adoption). Must be a registered version `<= latest`. |
+| `strictSource`        | `boolean`                          | `true`              | When `false`, skip validation against the source schema before migrating.                                              |
+| `onMigration`         | `(step: AppliedMigration) => void` | _none_              | Observability hook fired once per applied migration step.                                                              |
+| `onDeprecation`       | `(issue: ValidationIssue) => void` | _none_              | Observability hook fired once per deprecation warning emitted.                                                         |
+
+A document already at `latest` is validated exactly once, even with
+`strictSource: true`.
+
+### Configuration errors fail at module load
+
+`defineSchema` and `createRegistry` throw `InvalidRegistryError` (code
+`INVALID_REGISTRY`) as soon as the configuration is wrong, so a bad registry
+never reaches `process(...)`:
+
+- duplicate schema versions or duplicate migrations, a `latest` or
+  `minSupportedVersion` that is not registered, `minSupportedVersion` above
+  `latest`, or a gap in the chain from `minSupportedVersion` to `latest`;
+- an `assumeVersion` that is not registered or is above `latest` (below
+  `minSupportedVersion` is allowed: such documents are rejected as retired);
+- a migration whose `from` or `to` is not a version, or not a registered
+  schema version;
+- an invalid `deprecated[].path` (the message includes the path error).
+
+Migrations must be synchronous: an `up` that returns a Promise (or any
+thenable) fails with `MIGRATION_FAILED`, and later steps do not run.
 
 ### Adopting on existing data (no version field yet)
 
@@ -293,6 +314,8 @@ Semantics:
   configured, otherwise emits `MISSING_VERSION`.
 - The function must be pure (same input ⇒ same output, no side effects);
   thrown errors propagate.
+- With `versionField`, only the document's **own** property is read; an
+  inherited `version` (from a prototype) is not a version.
 
 ## Observability hooks
 
@@ -451,6 +474,10 @@ emit.
 runtime dependencies, custom error codes, or to wrap an existing JSON
 schema engine.
 
+A validator that returns `ok: false` without any issue still fails the
+document with exactly one `VALIDATION_FAILED` issue (`Validator returned ok:
+false without any issues.`), so `errors` is never empty.
+
 This is the Quick start, rewritten without Zod — same shape, same
 behaviour:
 
@@ -558,6 +585,8 @@ Rules:
 - After `]` only `.`, `[` or the end of the path may follow (`a[0]b` is an
   error, write `a[0].b`).
 - A key that is present with the value `null` counts as present.
+- Paths are parsed when the schema is defined, so a typo fails at module
+  load, never inside `process(...)`.
 
 Issue and warning `path`s use the same notation, and keys that would be
 ambiguous bare (empty, `*`, containing `.` `[` `]` `"`, or with whitespace at

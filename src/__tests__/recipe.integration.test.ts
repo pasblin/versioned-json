@@ -250,7 +250,11 @@ describe('recipe family – integration', () => {
     const result = recipeRegistry.process(malformed);
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.errors.some((e) => e.code.startsWith('ZOD_'))).toBe(true);
-    expect(result.errors.some((e) => e.path === 'year')).toBe(true);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toMatchObject({
+      code: 'ZOD_invalid_type',
+      path: 'year',
+      stage: 'source',
+    });
   });
 });
