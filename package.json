@@ -30,19 +30,29 @@
   "sideEffects": false,
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./zod": {
-      "types": "./dist/adapters/zod/index.d.ts",
-      "import": "./dist/adapters/zod/index.js",
-      "require": "./dist/adapters/zod/index.cjs"
+      "import": {
+        "types": "./dist/adapters/zod/index.d.ts",
+        "default": "./dist/adapters/zod/index.js"
+      },
+      "require": {
+        "types": "./dist/adapters/zod/index.d.cts",
+        "default": "./dist/adapters/zod/index.cjs"
+      }
     },
     "./package.json": "./package.json"
   },
   "peerDependencies": {
-    "zod": "^3.0.0 || ^4.0.0"
+    "zod": "^3.20.0 || ^4.0.0"
   },
   "peerDependenciesMeta": {
     "zod": {
@@ -62,12 +72,13 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "build": "tsup",
+    "build": "rimraf dist && tsup",
     "dev": "tsup --watch",
     "clean": "rimraf dist coverage",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "smoke": "node scripts/smoke.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
@@ -77,7 +88,7 @@
     "prepublishOnly": "npm run clean && npm run build",
     "changeset": "changeset",
     "version-packages": "changeset version",
-    "release": "npm run build && changeset publish"
+    "release": "changeset publish"
   },
   "engines": {
     "node": ">=22"

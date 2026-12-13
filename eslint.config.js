@@ -35,8 +35,13 @@ export default defineConfig(
     },
   },
   {
-    files: ['*.config.{js,ts}', '*.config.*.{js,ts}', 'scripts/**/*.{js,ts}'],
+    files: ['*.config.{js,ts}', '*.config.*.{js,ts}', 'scripts/**/*.{js,mjs,ts}'],
     extends: [tseslint.configs.disableTypeChecked],
+  },
+  {
+    // Plain Node ESM scripts (not part of the TypeScript project).
+    files: ['scripts/**/*.mjs'],
+    languageOptions: { globals: { console: 'readonly' } },
   },
   prettier,
 );

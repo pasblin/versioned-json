@@ -1,5 +1,8 @@
 import { defineConfig } from 'tsup';
 
+// `dist/` is wiped once by the `build` script (`rimraf dist && tsup`). Per-config
+// `clean` would race: both configs share `outDir` and tsup runs them in parallel,
+// so one config's clean could delete the other's fresh output.
 export default defineConfig([
   // Library bundles: ESM + CJS, full d.ts, never inlines the optional Zod
   // peer dependency.
@@ -11,7 +14,7 @@ export default defineConfig([
     format: ['esm', 'cjs'],
     dts: true,
     sourcemap: true,
-    clean: true,
+    clean: false,
     treeshake: true,
     minify: false,
     target: 'es2022',
