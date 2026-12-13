@@ -57,6 +57,8 @@ npm install @pasblin/versioned-json
 npm install @pasblin/versioned-json zod
 ```
 
+Requires Node.js 22 or later.
+
 ## Quick start
 
 ```ts
@@ -773,6 +775,9 @@ import from `@pasblin/versioned-json/zod`.
 ## Development
 
 ```bash
+# Use the Node.js version pinned in .nvmrc
+nvm use
+
 # Install dependencies
 npm install
 
