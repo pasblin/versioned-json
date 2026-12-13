@@ -1011,11 +1011,29 @@ export const createRegistry = <V extends Version, TLatest>(
   });
 };
 
+/**
+ * Cap, in UTF-16 code units, of the text of an `Error` thrown by a migration.
+ * It is the only diagnostic a failed migration exposes, so the cap is
+ * generous (a schema library's aggregated message fits), but a document
+ * interpolated into the message never makes every result unbounded.
+ */
+const ERROR_CAUSE_LIMIT = 10_000;
+
+/** Reads one property of a thrown value; a throwing getter reads as such. */
+const readProperty = (read: () => unknown): string => {
+  try {
+    return String(read());
+  } catch {
+    return '<unreadable>';
+  }
+};
+
 const stringifyCause = (cause: unknown): string => {
   if (cause instanceof Error) {
-    // VersionedJsonError extends Error, so one check covers both. The text is
-    // kept whole: it is the only diagnostic a failed migration exposes.
-    return `${cause.name}: ${cause.message}`;
+    // VersionedJsonError extends Error, so one check covers both.
+    const name = readProperty(() => cause.name);
+    const message = readProperty(() => cause.message);
+    return truncate(`${name}: ${message}`, ERROR_CAUSE_LIMIT);
   }
   // User code may `throw` anything: a plain object, a bigint, a circular
   // structure, `undefined`. The renderer never throws and always returns a

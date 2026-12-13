@@ -553,7 +553,8 @@ describe('verifier follow-ups', () => {
         latest: v2,
       });
     expect(build).toThrow(InvalidRegistryError);
-    expect(build).toThrow(message);
+    // The whole message, not a substring.
+    expect(build).toThrow(new InvalidRegistryError(message));
   });
 
   // The text of an Error thrown by `up` is the only diagnostic process()
@@ -580,6 +581,44 @@ describe('verifier follow-ups', () => {
     expect(result.errors[0]?.meta).toEqual({ from: 1, to: 2, cause: `Error: ${message}` });
   });
 
+  const failingWith = (thrown: unknown) =>
+    createRegistry({
+      schemas: [v1, v2],
+      migrations: [
+        defineMigration({
+          from: 1,
+          to: 2,
+          up: (): unknown => {
+            throw thrown;
+          },
+        }),
+      ],
+      latest: v2,
+    });
+
+  // A generous cap: a schema library's aggregated message fits, a document
+  // interpolated into the message does not make every result unbounded.
+  it('caps the Error text of a failed migration at 10,000 characters', () => {
+    const message = 'x'.repeat(20_000);
+    const result = failingWith(new Error(message)).process({ version: 1 });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.errors[0]?.meta?.['cause']).toBe(`${`Error: ${message}`.slice(0, 10_000)}…`);
+  });
+
+  it('reports an Error whose message cannot be read instead of throwing', () => {
+    const error = new Error('hidden');
+    Object.defineProperty(error, 'message', {
+      get: () => {
+        throw new Error('getter boom');
+      },
+    });
+    const result = failingWith(error).process({ version: 1 });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.errors[0]?.meta).toEqual({ from: 1, to: 2, cause: 'Error: <unreadable>' });
+  });
+
   // S6 from JavaScript: a validator may omit the arrays its type promises.
   it('treats ok: false without an errors array as a failure without issues', () => {
     const loose = defineSchema({
@@ -602,6 +641,22 @@ describe('verifier follow-ups', () => {
       warnings: [],
       meta: { detectedVersion: 1, targetVersion: 1 },
     });
+  });
+
+  it('keeps the validator errors and an empty warnings list when ok: false omits warnings', () => {
+    const own = { severity: 'error', code: 'OWN', message: 'own error', path: 'a' } as const;
+    const loose = defineSchema({
+      version: 1,
+      validator: {
+        validate: () => ({ ok: false, errors: [own] }) as unknown as ValidationResult<unknown>,
+      },
+    });
+    const registry = createRegistry({ schemas: [loose], migrations: [], latest: loose });
+    const result = registry.process({ version: 1 });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.errors).toEqual([{ ...own, stage: 'source' }]);
+    expect(result.warnings).toEqual([]);
   });
 
   it('accepts ok: true without a warnings array', () => {
