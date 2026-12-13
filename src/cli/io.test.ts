@@ -38,15 +38,26 @@ describe('writeFileAtomic', () => {
     expect(await readdir(dir)).toEqual(['out.json']);
   });
 
-  it('replaces an existing file and keeps its permission bits', async () => {
+  it('replaces an existing file without leaving a temp file', async () => {
     const target = join(dir, 'out.json');
     await writeFile(target, 'old');
-    await chmod(target, 0o600);
     await writeFileAtomic(target, 'new');
     expect(await readFile(target, 'utf-8')).toBe('new');
-    expect((await stat(target)).mode & 0o777).toBe(0o600);
     expect(await readdir(dir)).toEqual(['out.json']);
   });
+
+  // Windows only maps chmod to the read-only bit and reports 0o666 for any
+  // writable file, so POSIX permission bits cannot be asserted there.
+  it.skipIf(process.platform === 'win32')(
+    'keeps the permission bits of the file it replaces',
+    async () => {
+      const target = join(dir, 'out.json');
+      await writeFile(target, 'old');
+      await chmod(target, 0o600);
+      await writeFileAtomic(target, 'new');
+      expect((await stat(target)).mode & 0o777).toBe(0o600);
+    },
+  );
 
   it('rejects and cleans the temp file when the final rename fails', async () => {
     const target = join(dir, 'out.json');
