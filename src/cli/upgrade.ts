@@ -43,8 +43,9 @@ export interface UpgradeDeps {
   /**
    * Writes a UTF-8 text file (overwriting). The Node wiring writes a regular
    * file atomically (temp file + rename), so a failure never leaves a
-   * half-written `--out`; it follows symbolic links and writes non-regular
-   * targets (devices, named pipes) directly.
+   * half-written `--out`; it follows symbolic links and writes directly to
+   * targets that replacing would alter (devices, named pipes, hard-linked,
+   * foreign-owned or read-only files).
    */
   readonly writeFile: (path: string, data: string) => Promise<void>;
   /** Reads stdin to end as UTF-8 text. */
@@ -212,6 +213,22 @@ export const pickRegistry = (mod: unknown): RegistryLike | null => {
 };
 
 /**
+ * The `at …` frames of a thrown `Error`'s stack, one per line and each ending
+ * in a newline, so a registry failure points at the hook that threw. Empty
+ * for non-`Error` values and for errors without frames.
+ *
+ * @internal
+ */
+export const stackFrames = (e: unknown): string => {
+  if (!(e instanceof Error) || typeof e.stack !== 'string') return '';
+  return e.stack
+    .split('\n')
+    .filter((line) => /^\s+at /.test(line))
+    .map((line) => `${line}\n`)
+    .join('');
+};
+
+/**
  * Turns anything that can be thrown into a printable message. `Error`s give
  * their message; strings pass through; other values are JSON-encoded; and
  * `undefined` / `null` / unprintable values never render as "undefined".
@@ -330,7 +347,9 @@ export const runUpgrade = async (
     result = registry.process(parsed);
   } catch (e) {
     const subject = options.input === '-' ? 'stdin' : JSON.stringify(options.input);
-    deps.stderr(`registry threw while processing ${subject}: ${errorMessage(e)}\n`);
+    deps.stderr(
+      `registry threw while processing ${subject}: ${errorMessage(e)}\n${stackFrames(e)}`,
+    );
     return UpgradeExitCode.Misuse;
   }
 

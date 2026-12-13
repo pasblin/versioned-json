@@ -572,7 +572,13 @@ describe('runUpgrade – failure modes', () => {
         'registry.js': {
           default: {
             process: () => {
-              throw new Error('hook exploded');
+              const err = new Error('hook exploded');
+              err.stack = [
+                'Error: hook exploded',
+                '    at onMigration (file:///app/registry.js:3:9)',
+                '    at process (file:///app/registry.js:7:5)',
+              ].join('\n');
+              throw err;
             },
           },
         },
@@ -583,7 +589,12 @@ describe('runUpgrade – failure modes', () => {
       deps,
     );
     expect(code).toBe(UpgradeExitCode.Misuse);
-    expect(io.stderr.join('')).toBe('registry threw while processing "doc.json": hook exploded\n');
+    // The stack frames follow the message so the failing hook can be found.
+    expect(io.stderr.join('')).toBe(
+      'registry threw while processing "doc.json": hook exploded\n' +
+        '    at onMigration (file:///app/registry.js:3:9)\n' +
+        '    at process (file:///app/registry.js:7:5)\n',
+    );
     expect(io.stdout).toEqual([]);
     expect(io.files.size).toBe(0);
   });

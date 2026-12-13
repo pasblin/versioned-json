@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -115,6 +116,33 @@ describe('writeFileAtomic', () => {
       expect(await received).toBe('{"a":1}\n');
       expect((await lstat(fifo)).isFIFO()).toBe(true);
       expect(await readdir(dir)).toEqual(['pipe']);
+    },
+  );
+
+  // Root bypasses permission bits, so the read-only guard cannot be observed.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'rejects a read-only target and leaves it untouched, like a plain write',
+    async () => {
+      const target = join(dir, 'out.json');
+      await writeFile(target, 'old');
+      await chmod(target, 0o444);
+      await expect(writeFileAtomic(target, 'new')).rejects.toThrow(/EACCES/);
+      expect(await readFile(target, 'utf-8')).toBe('old');
+      expect(await readdir(dir)).toEqual(['out.json']);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'writes in place when the target has other hard links, so every link sees the content',
+    async () => {
+      const target = join(dir, 'out.json');
+      const other = join(dir, 'other.json');
+      await writeFile(target, 'old');
+      await link(target, other);
+      await writeFileAtomic(target, 'new');
+      expect(await readFile(other, 'utf-8')).toBe('new');
+      expect((await stat(target)).nlink).toBe(2);
+      expect((await readdir(dir)).sort()).toEqual(['other.json', 'out.json']);
     },
   );
 

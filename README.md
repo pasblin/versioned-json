@@ -890,8 +890,10 @@ Options:
   A regular file is written atomically (temp file + rename) and keeps its
   permission bits, a failed document never touches an existing `--out`, and
   upgrading in place (`--out` equal to the input) works. A symbolic link is
-  followed (the link stays, its target gets the content), and a target that
-  is not a regular file (`/dev/stdout`, a named pipe) is written directly.
+  followed (the link stays, its target gets the content). A target that is
+  not a regular file (`/dev/stdout`, a named pipe), a file with other hard
+  links, a file owned by another user and a read-only file are written
+  directly, as a plain write would (a read-only file fails with `EACCES`).
 - `--pretty` — pretty-print the JSON output (2 spaces).
 - `--quiet` — suppress warnings on stderr.
 - `--allow-failed` — exit `0` even when the document fails validation or
@@ -902,7 +904,8 @@ Options:
 Exit codes are stable: `0` success, `1` the document failed validation or
 migration, `2` misuse (bad arguments, registry not loadable, a registry that
 throws while processing — reported as
-`registry threw while processing "<input>": <message>`). A leading UTF-8 BOM
+`registry threw while processing "<input>": <message>`, followed by the
+error's stack frames). A leading UTF-8 BOM
 in the input is ignored, and a closed stdout pipe (`| head`) exits quietly
 with the computed exit code.
 

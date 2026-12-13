@@ -5,7 +5,9 @@
  * @packageDocumentation
  */
 
+import { constants, type Stats } from 'node:fs';
 import {
+  access,
   chmod,
   lstat,
   readFile,
@@ -24,17 +26,37 @@ const isMissing = (e: unknown): boolean =>
   typeof e === 'object' && e !== null && (e as NodeJS.ErrnoException).code === 'ENOENT';
 
 /**
+ * Whether renaming a new file over the regular file `target` keeps what a
+ * plain overwrite keeps: no other hard link would be detached, the owner
+ * would not change, and this process may write the file at all.
+ */
+const canReplace = async (target: string, existing: Stats): Promise<boolean> => {
+  if (existing.nlink > 1) return false;
+  const uid = process.getuid?.();
+  if (uid !== undefined && existing.uid !== uid) return false;
+  return access(target, constants.W_OK).then(
+    () => true,
+    () => false,
+  );
+};
+
+/**
  * Writes `data` to `path` atomically: the content goes to a temporary file in
  * the same directory (same filesystem, so `rename` is atomic) and is renamed
  * over the target. Readers never observe a half-written file, and a failure
  * leaves any existing target untouched. The temp file is removed on failure.
- * An existing target keeps its permission bits.
+ * An existing target keeps its permission bits, and the temp file is created
+ * with them, so a restricted target is never readable through it.
  *
  * - A symbolic link is followed: the link survives and its target receives
  *   the content (a dangling link gets its target created).
  * - A target that exists but is not a regular file (a device such as
  *   `/dev/null` or `/dev/stdout`, a named pipe, a process substitution) is
  *   written directly, as a plain `writeFile` would.
+ * - A regular file that replacing would change in other ways is written
+ *   directly too: one with other hard links, one owned by another user
+ *   (replacing it would change its owner), and one this process may not
+ *   write (the write fails with `EACCES`, as a plain `writeFile` would).
  *
  * @internal
  */
@@ -57,7 +79,7 @@ export const writeFileAtomic = async (path: string, data: string): Promise<void>
     if (isMissing(e)) return undefined;
     throw e;
   });
-  if (existing !== undefined && !existing.isFile()) {
+  if (existing !== undefined && !(existing.isFile() && (await canReplace(target, existing)))) {
     await writeFile(target, data, 'utf-8');
     return;
   }
@@ -66,7 +88,11 @@ export const writeFileAtomic = async (path: string, data: string): Promise<void>
     `.${basename(target)}.${String(process.pid)}.${Math.random().toString(36).slice(2)}.tmp`,
   );
   try {
-    await writeFile(tmp, data, { encoding: 'utf-8', flag: 'wx' });
+    await writeFile(tmp, data, {
+      encoding: 'utf-8',
+      flag: 'wx',
+      mode: existing === undefined ? 0o666 : existing.mode & 0o777,
+    });
     if (existing !== undefined) await chmod(tmp, existing.mode & 0o7777);
     await rename(tmp, target);
   } catch (e) {
