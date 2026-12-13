@@ -47,6 +47,8 @@ export type { Schema, SchemaInput } from './schema/schema.js';
 export { DEPRECATED_FIELD_CODE } from './schema/deprecation.js';
 export type { DeprecatedField } from './schema/deprecation.js';
 export { collectDeprecationWarnings } from './schema/deprecationWalker.js';
+export { formatPath, InvalidPathError, parsePath } from './schema/path.js';
+export type { PathSegment } from './schema/path.js';
 
 export { defineMigration } from './migration/migration.js';
 export type { Migration, MigrationInput } from './migration/migration.js';

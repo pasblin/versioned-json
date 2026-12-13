@@ -4,10 +4,10 @@
  * Grammar (informal):
  *
  * ```
- * path     := segment ( ('.' key) | index )*
- * segment  := key | index
- * key      := [^.\[]+
- * index    := '[' ( <non-negative integer> | '*' ) ']'
+ * path     := segment ( ('.' key) | bracket )*
+ * segment  := key | bracket
+ * key      := [^.\[\]]+   (no leading/trailing whitespace, not "*")
+ * bracket  := '[' ( <non-negative integer> | '*' | <JSON string> ) ']'
  * ```
  *
  * Examples of valid paths:
@@ -17,6 +17,11 @@
  * - `items[*]`
  * - `items[0].sub.flag`
  * - `items[*].children[*].name`
+ * - `["a.b"]`, `meta["x.y"].z` (quoted keys address any key, including
+ *   keys containing `.`, `[`, `]`, `"`, whitespace at the edges, `*`, or the
+ *   empty string)
+ *
+ * `[*]` matches every element of an array; it never iterates object values.
  *
  * Anything outside the grammar throws {@link InvalidPathError} so callers
  * find typos early.
@@ -56,6 +61,31 @@ export class InvalidPathError extends Error {
 
 const isDigit = (ch: string): boolean => ch >= '0' && ch <= '9';
 
+const STAR_HINT =
+  'a bare "*" is not a wildcard; use "[*]" for every array element or ["*"] for a literal "*" key';
+
+/**
+ * Reads a JSON string literal starting at `path[start] === '"'` and returns
+ * the decoded key plus the index just past the closing quote.
+ */
+const readQuotedKey = (path: string, start: number): { name: string; next: number } => {
+  let j = start + 1;
+  while (j < path.length && path[j] !== '"') {
+    j += path[j] === '\\' ? 2 : 1;
+  }
+  if (j >= path.length) {
+    throw new InvalidPathError(path, start, 'unterminated quoted key');
+  }
+  const literal = path.slice(start, j + 1);
+  let name: unknown;
+  try {
+    name = JSON.parse(literal);
+  } catch {
+    throw new InvalidPathError(path, start, `invalid quoted key ${literal}`);
+  }
+  return { name: name as string, next: j + 1 };
+};
+
 /**
  * Parses a path string into an ordered list of {@link PathSegment | segments}.
  *
@@ -69,6 +99,8 @@ export const parsePath = (path: string): readonly PathSegment[] => {
 
   const segments: PathSegment[] = [];
   let i = 0;
+  // True right after a "]": only ".", "[" or the end may follow.
+  let afterBracket = false;
 
   while (i < path.length) {
     const ch = path[i];
@@ -84,10 +116,21 @@ export const parsePath = (path: string): readonly PathSegment[] => {
       if (path[i] === '.' || path[i] === '[' || path[i] === ']') {
         throw new InvalidPathError(path, i, 'expected a key after "."');
       }
+      afterBracket = false;
       continue;
     }
 
     if (ch === '[') {
+      if (path[i + 1] === '"') {
+        const { name, next } = readQuotedKey(path, i + 1);
+        if (path[next] !== ']') {
+          throw new InvalidPathError(path, next, 'expected "]" after quoted key');
+        }
+        segments.push({ kind: 'key', name });
+        i = next + 1;
+        afterBracket = true;
+        continue;
+      }
       const end = path.indexOf(']', i);
       if (end === -1) {
         throw new InvalidPathError(path, i, 'unterminated "["');
@@ -106,13 +149,14 @@ export const parsePath = (path: string): readonly PathSegment[] => {
           throw new InvalidPathError(
             path,
             i + 1,
-            `invalid index "${inside}" (expected non-negative integer or "*")`,
+            `invalid index "${inside}" (expected non-negative integer, "*" or a quoted key)`,
           );
         }
         const index = Number.parseInt(inside, 10);
         segments.push({ kind: 'index', index });
       }
       i = end + 1;
+      afterBracket = true;
       continue;
     }
 
@@ -120,16 +164,69 @@ export const parsePath = (path: string): readonly PathSegment[] => {
       throw new InvalidPathError(path, i, 'unmatched "]"');
     }
 
+    if (afterBracket) {
+      throw new InvalidPathError(path, i, 'expected "." or "[" after "]"');
+    }
+
     // Read a bare key until the next separator.
     let j = i;
     while (j < path.length && path[j] !== '.' && path[j] !== '[' && path[j] !== ']') {
       j += 1;
     }
-    segments.push({ kind: 'key', name: path.slice(i, j) });
+    const name = path.slice(i, j);
+    if (name === '*') {
+      throw new InvalidPathError(path, i, STAR_HINT);
+    }
+    if (name.trim() !== name) {
+      throw new InvalidPathError(
+        path,
+        i,
+        `key "${name}" has leading or trailing whitespace; write [${JSON.stringify(name)}] if it is intended`,
+      );
+    }
+    segments.push({ kind: 'key', name });
     i = j;
   }
 
   return segments;
+};
+
+const needsQuoting = (key: string): boolean =>
+  key.length === 0 || key === '*' || /[.[\]"]/.test(key) || key.trim() !== key;
+
+/**
+ * Appends an object key to a rendered path, quoting it as `["…"]` when the
+ * bare form would be ambiguous (empty, `*`, contains `.` `[` `]` `"`, or has
+ * leading/trailing whitespace). Shared by every issue/hit path renderer.
+ *
+ * @internal
+ */
+export const appendPathKey = (prefix: string, key: string): string => {
+  if (needsQuoting(key)) return `${prefix}[${JSON.stringify(key)}]`;
+  return prefix.length === 0 ? key : `${prefix}.${key}`;
+};
+
+/**
+ * Appends an array index to a rendered path.
+ *
+ * @internal
+ */
+export const appendPathIndex = (prefix: string, index: number): string =>
+  `${prefix}[${String(index)}]`;
+
+/**
+ * Renders a list of path segments (string keys, numeric indices, symbols)
+ * into the dot/bracket notation used by every issue `path` in the library.
+ * The output parses back with {@link parsePath}.
+ *
+ * @public
+ */
+export const formatPath = (segments: readonly PropertyKey[]): string => {
+  let out = '';
+  for (const seg of segments) {
+    out = typeof seg === 'number' ? appendPathIndex(out, seg) : appendPathKey(out, String(seg));
+  }
+  return out;
 };
 
 /**
@@ -169,11 +266,6 @@ export const walkPath = (doc: unknown, segments: readonly PathSegment[]): readon
   return hits;
 };
 
-const appendKey = (prefix: string, key: string): string =>
-  prefix.length === 0 ? key : `${prefix}.${key}`;
-
-const appendIndex = (prefix: string, index: number): string => `${prefix}[${String(index)}]`;
-
 const walk = (
   doc: unknown,
   segments: readonly PathSegment[],
@@ -192,20 +284,20 @@ const walk = (
   if (seg.kind === 'key') {
     if (!isPlainObject(doc)) return;
     if (!Object.prototype.hasOwnProperty.call(doc, seg.name)) return;
-    walk(doc[seg.name], segments, cursor + 1, appendKey(prefix, seg.name), out);
+    walk(doc[seg.name], segments, cursor + 1, appendPathKey(prefix, seg.name), out);
     return;
   }
 
   if (seg.kind === 'index') {
     if (!Array.isArray(doc)) return;
     if (seg.index >= doc.length) return;
-    walk(doc[seg.index], segments, cursor + 1, appendIndex(prefix, seg.index), out);
+    walk(doc[seg.index], segments, cursor + 1, appendPathIndex(prefix, seg.index), out);
     return;
   }
 
   // wildcard
   if (!Array.isArray(doc)) return;
   for (let i = 0; i < doc.length; i += 1) {
-    walk(doc[i], segments, cursor + 1, appendIndex(prefix, i), out);
+    walk(doc[i], segments, cursor + 1, appendPathIndex(prefix, i), out);
   }
 };

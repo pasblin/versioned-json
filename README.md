@@ -518,6 +518,22 @@ live. The grammar is intentionally tiny:
 | `tags[0]`                   | The first element of the `tags` array.                            |
 | `items[*].sub.flag`         | The `sub.flag` key on every element of `items`.                   |
 | `parents[*].children[*].id` | A wildcard at every array level — most useful for legacy renames. |
+| `["a.b"]`, `meta["x.y"].z`  | A quoted key (JSON string syntax) for keys containing `.` or `[`. |
+
+Rules:
+
+- `[*]` matches every element of an **array**; it never iterates object
+  values.
+- A bare key cannot be `*` and cannot start or end with whitespace; use
+  `[*]` for the wildcard, or quote the key (`["*"]`, `[" name"]`).
+- After `]` only `.`, `[` or the end of the path may follow (`a[0]b` is an
+  error, write `a[0].b`).
+- A key that is present with the value `null` counts as present.
+
+Issue and warning `path`s use the same notation, and keys that would be
+ambiguous bare (empty, `*`, containing `.` `[` `]` `"`, or with whitespace at
+the edges) are rendered quoted, so every reported path parses back with
+`parsePath`. `formatPath(segments)` renders a segment list the same way.
 
 No other operators are supported (no slices, no regex, no conditional
 selectors). If you need them, build the deprecation list dynamically before
