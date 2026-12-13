@@ -157,8 +157,15 @@ export interface RegistryConfig<V extends Version, TLatest> {
    * and gives full control over how the version is detected.
    *
    * Useful when the version lives in a non-root location (e.g. `meta.schema`),
-   * is encoded in a `$schema` URL, must be derived from the document content,
-   * or is supplied externally (filename, HTTP header, etc.).
+   * is encoded in a `$schema` URL, or must be derived from the document
+   * content.
+   *
+   * It is called twice when migrations run: on the input, and on the
+   * migrated output for the output version check (which expects the latest
+   * version). So it must read the version from the document it receives. A
+   * version known only from outside (filename, HTTP header) can be a fallback
+   * for documents that declare none: `(doc) => readVersion(doc) ?? external`;
+   * the migrations stamp the version on their output, so the check reads it.
    *
    * Return `undefined` to signal "no version detected" — the registry then
    * falls back to {@link RegistryConfig.assumeVersion | assumeVersion} or

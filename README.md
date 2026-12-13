@@ -119,7 +119,10 @@ if (result.ok) {
 problems throw the matching subclass — `MissingVersionError`,
 `UnknownVersionError`, `FutureVersionError` or
 `UnsupportedLegacyVersionError` — and every one of them is still an
-`instanceof ValidationFailedError` and `instanceof VersionedJsonError`.
+`instanceof ValidationFailedError` and `instanceof VersionedJsonError`. Their
+`code` is the issue's code (`MISSING_VERSION`, `UNKNOWN_VERSION`,
+`FUTURE_VERSION`, `UNSUPPORTED_LEGACY_VERSION`) and their `name` the subclass
+name; every other failure has `code: 'VALIDATION_FAILED'`.
 
 ```ts
 try {
@@ -328,10 +331,9 @@ falls back to `assumeVersion` when configured, otherwise `MISSING_VERSION`.
 ## Custom version detection
 
 When the version is not at the root or follows a non-trivial encoding —
-nested under `meta.schemaVersion`, encoded in a `$schema` URL, derived from
-the document content, or supplied by an external source (filename, HTTP
-header) — pass a `resolveVersion(input)` function. It overrides
-`versionField` and gives you full control:
+nested under `meta.schemaVersion`, encoded in a `$schema` URL, or derived
+from the document content — pass a `resolveVersion(input)` function. It
+overrides `versionField` and gives you full control:
 
 ```ts
 createRegistry({
@@ -355,6 +357,14 @@ Semantics:
   configured, otherwise emits `MISSING_VERSION`.
 - The function must be pure (same input ⇒ same output, no side effects);
   thrown errors propagate.
+- It is also called on the migrated output, for the
+  [output version check](#migration-output-must-satisfy-the-latest-schema),
+  so it must read the version from the document it receives. A version
+  known only from outside (a filename, an HTTP header) works as a fallback
+  for documents that declare none —
+  `resolveVersion: (doc) => readVersion(doc) ?? versionFromFilename` — because
+  the migrations stamp the latest version on their output, where the check
+  reads it.
 - With `versionField`, only the document's **own** property is read; an
   inherited `version` (from a prototype) is not a version.
 
@@ -922,6 +932,18 @@ projects:
 import { createRegistry } from '@pasblin/versioned-json'; // ESM
 const { createRegistry } = require('@pasblin/versioned-json'); // CJS
 ```
+
+The declarations use `NoInfer`, so consumers need **TypeScript 5.4 or
+later**.
+
+- `registry.latest` is typed as the union of the registered versions, not
+  the literal latest version.
+- String versions need a string comparator such as
+  `lexicographicVersionComparator`. This is checked when the registry is
+  built (`createRegistry` throws `InvalidRegistryError`), not by the
+  compiler.
+- `versionField` is accepted together with `resolveVersion`; it is ignored
+  for detection when `resolveVersion` is set.
 
 `zod` is declared as an **optional** peer dependency (`^3.20.0 || ^4.0.0`):
 only install it if you import from `@pasblin/versioned-json/zod`. On zod 3 the
