@@ -763,16 +763,27 @@ cat doc.json | versioned-json upgrade --registry ./registry.js -
 
 Options:
 
-- `--registry <path>` (required) — path to a built JS module exporting a
-  `Registry` (default export or a named `registry` export).
+- `--registry <path>` (required) — path or `file://` URL of a built JS
+  module exporting a `Registry` (default export or a named `registry`
+  export). CommonJS output from `tsc` (`exports.default = registry`) is
+  supported.
 - `--out <path>` — write the migrated document to a file; defaults to stdout.
-- `--pretty` — pretty-print the JSON output.
+  The file is written atomically (temp file + rename), a failed document
+  never touches an existing `--out`, and upgrading in place (`--out` equal to
+  the input) works.
+- `--pretty` — pretty-print the JSON output (2 spaces).
 - `--quiet` — suppress warnings on stderr.
-- `--allow-failed` — exit `0` even when the document fails.
+- `--allow-failed` — exit `0` even when the document fails validation or
+  migration. Nothing is written to stdout or `--out`; the issues are still
+  reported on stderr.
 - `-h`, `--help` — show help.
 
 Exit codes are stable: `0` success, `1` the document failed validation or
-migration, `2` misuse (bad arguments, registry not loadable, etc.).
+migration, `2` misuse (bad arguments, registry not loadable, a registry that
+throws while processing — reported as
+`registry threw while processing "<input>": <message>`). A leading UTF-8 BOM
+in the input is ignored, and a closed stdout pipe (`| head`) exits quietly
+with the computed exit code.
 
 The `<input>` positional is a file path, or `-` to read JSON from stdin.
 

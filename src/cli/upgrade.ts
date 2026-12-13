@@ -40,7 +40,10 @@ export type UpgradeExitCodeValue = (typeof UpgradeExitCode)[keyof typeof Upgrade
 export interface UpgradeDeps {
   /** Reads a UTF-8 text file. Reject with `code === 'ENOENT'` for missing. */
   readonly readFile: (path: string) => Promise<string>;
-  /** Writes a UTF-8 text file (overwriting). */
+  /**
+   * Writes a UTF-8 text file (overwriting). The Node wiring writes atomically
+   * (temp file + rename), so a failure never leaves a half-written `--out`.
+   */
   readonly writeFile: (path: string, data: string) => Promise<void>;
   /** Reads stdin to end as UTF-8 text. */
   readonly readStdin: () => Promise<string>;
@@ -49,7 +52,7 @@ export interface UpgradeDeps {
   /** Emits a chunk to stderr (no implicit newline). */
   readonly stderr: (text: string) => void;
   /**
-   * Dynamically imports a module by absolute or `file://` URL. Returning
+   * Dynamically imports a module by absolute path or `file://` URL. Returning
    * `unknown` matches the runtime contract: the loader has no way of knowing
    * the shape of the exported registry.
    */
@@ -79,19 +82,23 @@ Arguments:
   <input>             Path to a JSON file, or '-' to read from stdin.
 
 Options:
-  --registry <path>   Required. Path to a built JS module exporting a
-                      Registry (default export or named 'registry').
+  --registry <path>   Required. Path or file:// URL of a built JS module
+                      exporting a Registry (default export or named
+                      'registry'; CommonJS output from tsc is supported).
   --out <path>        Write the migrated document to this file. When omitted
                       the document is written to stdout.
   --pretty            Pretty-print JSON output (2-space indent).
   --quiet             Suppress warnings on stderr.
-  --allow-failed      Exit 0 even when validation produces errors.
+  --allow-failed      Exit 0 even when the document fails validation or migration.
+                      Nothing is written to stdout or --out; the issues are
+                      still reported on stderr.
   -h, --help          Show this help text.
 
 Exit codes:
-  0  success (or --allow-failed)
+  0  success (or a failed document with --allow-failed)
   1  the document failed validation or migration
-  2  misuse (bad CLI args, registry not loadable, etc.)`;
+  2  misuse (bad CLI args, registry not loadable or throwing, unreadable
+     input, etc.)`;
 
 const PARSE_CONFIG = {
   options: {
@@ -176,20 +183,59 @@ const isRegistryLike = (value: unknown): value is RegistryLike =>
   typeof (value as { process?: unknown }).process === 'function';
 
 /**
- * Locates the registry inside a freshly-imported module. Looks at the
- * `default` and `registry` named exports in that order.
+ * Locates the registry inside a freshly-imported module. Looks, in order, at
+ * the `default` export, the `registry` named export, and then the same two
+ * keys one level down (`default.default`, `default.registry`), which is how a
+ * tsc-compiled CommonJS module (`exports.default = registry` with
+ * `__esModule`) surfaces through `import()`.
  *
  * @internal
  */
 export const pickRegistry = (mod: unknown): RegistryLike | null => {
   if (typeof mod !== 'object' || mod === null) return null;
   const record = mod as Record<string, unknown>;
-  const candidates = [record['default'], record['registry']];
+  const wrapped = record['default'];
+  const nested = typeof wrapped === 'object' && wrapped !== null ? wrapped : undefined;
+  const nestedRecord = nested as Record<string, unknown> | undefined;
+  const candidates = [
+    wrapped,
+    record['registry'],
+    nestedRecord?.['default'],
+    nestedRecord?.['registry'],
+  ];
   for (const candidate of candidates) {
     if (isRegistryLike(candidate)) return candidate;
   }
   return null;
 };
+
+/**
+ * Turns anything that can be thrown into a printable message. `Error`s give
+ * their message; strings pass through; other values are JSON-encoded; and
+ * `undefined` / `null` / unprintable values never render as "undefined".
+ *
+ * @internal
+ */
+export const errorMessage = (e: unknown): string => {
+  if (e instanceof Error) return e.message.length > 0 ? e.message : e.name;
+  if (typeof e === 'string') return e.length > 0 ? e : 'unknown error';
+  if (e === undefined || e === null) return 'unknown error';
+  if (typeof e === 'object') {
+    const message = (e as { message?: unknown }).message;
+    if (typeof message === 'string' && message.length > 0) return message;
+    try {
+      return JSON.stringify(e);
+    } catch {
+      return 'unknown error';
+    }
+  }
+  // Remaining primitives (number, boolean, bigint, symbol) and functions.
+  // eslint-disable-next-line @typescript-eslint/no-base-to-string
+  return String(e);
+};
+
+/** Strips a leading UTF-8 byte order mark, which `JSON.parse` rejects. */
+const stripBom = (text: string): string => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
 const formatIssue = (issue: ValidationIssue): string => {
   const where = issue.path.length === 0 ? '<root>' : issue.path;
@@ -224,7 +270,7 @@ export const runUpgrade = async (
   try {
     options = parseUpgradeArgs(argv);
   } catch (e) {
-    deps.stderr(`${(e as Error).message}\n\n${USAGE}\n`);
+    deps.stderr(`${errorMessage(e)}\n\n${USAGE}\n`);
     return UpgradeExitCode.Misuse;
   }
 
@@ -234,14 +280,15 @@ export const runUpgrade = async (
   }
 
   // Load the registry module.
-  const registryAbsolute = deps.resolvePath(options.registryPath);
+  // `file://` URLs are already absolute: pass them through untouched.
+  const registryAbsolute = options.registryPath.startsWith('file://')
+    ? options.registryPath
+    : deps.resolvePath(options.registryPath);
   let mod: unknown;
   try {
     mod = await deps.importModule(registryAbsolute);
   } catch (e) {
-    deps.stderr(
-      `Failed to load registry from "${options.registryPath}": ${(e as Error).message}\n`,
-    );
+    deps.stderr(`Failed to load registry from "${options.registryPath}": ${errorMessage(e)}\n`);
     return UpgradeExitCode.Misuse;
   }
   const registry = pickRegistry(mod);
@@ -261,20 +308,29 @@ export const runUpgrade = async (
         ? await deps.readStdin()
         : await deps.readFile(deps.resolvePath(options.input));
   } catch (e) {
-    deps.stderr(`Failed to read input "${options.input}": ${(e as Error).message}\n`);
+    deps.stderr(`Failed to read input "${options.input}": ${errorMessage(e)}\n`);
     return UpgradeExitCode.Misuse;
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(stripBom(raw));
   } catch (e) {
-    deps.stderr(`Input is not valid JSON: ${(e as Error).message}\n`);
+    deps.stderr(`Input is not valid JSON: ${errorMessage(e)}\n`);
     return UpgradeExitCode.Misuse;
   }
 
   // Run the pipeline.
-  const result = registry.process(parsed);
+  // A throwing hook, resolveVersion or validator is a registry problem, not
+  // a document verdict: report it as misuse (exit 2) instead of crashing.
+  let result: ProcessResult<unknown>;
+  try {
+    result = registry.process(parsed);
+  } catch (e) {
+    const subject = options.input === '-' ? 'stdin' : JSON.stringify(options.input);
+    deps.stderr(`registry threw while processing ${subject}: ${errorMessage(e)}\n`);
+    return UpgradeExitCode.Misuse;
+  }
 
   // Emit warnings (unless quiet).
   if (!options.quiet) {
@@ -304,7 +360,7 @@ export const runUpgrade = async (
     try {
       await deps.writeFile(deps.resolvePath(options.out), serialised);
     } catch (e) {
-      deps.stderr(`Failed to write output "${options.out}": ${(e as Error).message}\n`);
+      deps.stderr(`Failed to write output "${options.out}": ${errorMessage(e)}\n`);
       return UpgradeExitCode.Misuse;
     }
   }

@@ -8,34 +8,22 @@
  * @packageDocumentation
  */
 
-import { readFile, writeFile } from 'node:fs/promises';
-import { resolve as resolvePath } from 'node:path';
 import process from 'node:process';
-import { pathToFileURL } from 'node:url';
 
-import { runUpgrade, UpgradeExitCode, type UpgradeDeps } from './upgrade.js';
+import { createNodeDeps, ignoreEpipe } from './io.js';
+import { runUpgrade, UpgradeExitCode } from './upgrade.js';
 
-const readStdin = async (): Promise<string> => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin as AsyncIterable<Buffer | string>) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
-  }
-  return Buffer.concat(chunks).toString('utf-8');
-};
+// A closed pipe on the other end (`... | head`) must not crash with a stack
+// trace: keep going and exit with the code the run computed.
+ignoreEpipe(process.stdout);
+ignoreEpipe(process.stderr);
 
-const deps: UpgradeDeps = {
-  readFile: (path) => readFile(path, 'utf-8'),
-  writeFile: (path, data) => writeFile(path, data, 'utf-8'),
-  readStdin,
-  stdout: (text) => {
-    process.stdout.write(text);
-  },
-  stderr: (text) => {
-    process.stderr.write(text);
-  },
-  importModule: (specifier) => import(pathToFileURL(specifier).href),
-  resolvePath: (path) => resolvePath(process.cwd(), path),
-};
+const deps = createNodeDeps({
+  cwd: () => process.cwd(),
+  stdin: process.stdin as AsyncIterable<Buffer | string>,
+  stdout: process.stdout,
+  stderr: process.stderr,
+});
 
 const TOP_USAGE = `Usage: versioned-json <command> [options]
 
