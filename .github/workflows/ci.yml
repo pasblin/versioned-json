@@ -10,9 +10,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    name: Lint, typecheck, test, build
+    name: Lint, typecheck, test, build, smoke (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -39,8 +42,79 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      # Fails when coverage drops below the thresholds in vitest.config.ts.
       - name: Test
         run: npm run test:coverage
 
       - name: Build
         run: npm run build
+
+      # Packs the built package and checks it the way consumers use it.
+      - name: Smoke test packed tarball
+        run: npm run smoke
+
+  cross-platform:
+    name: Build, test, smoke (${{ matrix.os }}, Node 24)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Smoke test packed tarball
+        run: npm run smoke
+
+  # Proves the peer range floor: the zod adapter tests import zod 3 through the
+  # `zod3` alias, so install the exact declared floor under that name. Tests that
+  # need zod >= 3.25 (`zod3/v4`) live in `*.zod3v4.test.ts` and are excluded here.
+  zod3-floor:
+    name: zod 3 floor (3.20.0)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install zod 3.20.0 as zod3
+        run: npm install --no-save --ignore-scripts zod3@npm:zod@3.20.0
+
+      - name: Assert the installed zod3 version
+        run: |
+          version="$(node -p "require('zod3/package.json').version")"
+          echo "zod3 version: $version"
+          test "$version" = "3.20.0"
+
+      # Vitest does not check types: typecheck the sources and tests (the
+      # type-level inference assertions included) against zod 3.20.0 too.
+      # The zod3/v4 tests are excluded: that subpath only exists from 3.25.
+      - name: Typecheck against zod 3.20.0
+        run: npx tsc --noEmit -p tsconfig.zod3-floor.json
+
+      - name: Test zod adapter against zod 3.20.0
+        run: npx vitest run src/adapters/zod --exclude "**/*.zod3v4.test.ts"

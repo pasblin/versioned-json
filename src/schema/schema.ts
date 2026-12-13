@@ -18,6 +18,7 @@ import type { Version } from '../core/types.js';
 import type { ValidatorAdapter } from '../validation/validatorAdapter.js';
 
 import type { DeprecatedField } from './deprecation.js';
+import { parseDeprecatedPaths } from './deprecationWalker.js';
 
 /**
  * Frozen, fully-resolved schema for a single document version.
@@ -50,8 +51,9 @@ export interface SchemaInput<V extends Version, T> {
 /**
  * Builds a frozen {@link Schema}.
  *
- * The result is structurally immutable (`Object.freeze` on both the wrapper
- * and the `deprecated` array) so it can safely be shared across registries
+ * The result is structurally immutable (`Object.freeze` on the wrapper,
+ * the `deprecated` array and every descriptor in it, each a copy of the
+ * caller's object) so it can safely be shared across registries
  * and threads (workers).
  *
  * @example
@@ -65,10 +67,25 @@ export interface SchemaInput<V extends Version, T> {
  * });
  * ```
  *
+ * @throws {@link InvalidRegistryError}
+ *   When a `deprecated[].path` is outside the path grammar (the message
+ *   includes the {@link InvalidPathError} reason).
+ *
  * @public
  */
 export const defineSchema = <V extends Version, T>(input: SchemaInput<V, T>): Schema<V, T> => {
-  const deprecated = Object.freeze([...(input.deprecated ?? [])]);
+  // Each descriptor is copied and frozen: the walker caches parsed paths per
+  // descriptor reference, so a caller mutating its own object later must not
+  // be able to make that cache stale. A non-object entry (possible from
+  // JavaScript) is kept as is, so parseDeprecatedPaths reports it verbatim.
+  const deprecated = Object.freeze(
+    (input.deprecated ?? []).map((field): DeprecatedField => {
+      const value: unknown = field;
+      return typeof value === 'object' && value !== null ? Object.freeze({ ...field }) : field;
+    }),
+  );
+  // Parse every path now: a typo fails here, not inside `process`.
+  parseDeprecatedPaths(input.version, deprecated);
   return Object.freeze({
     version: input.version,
     validator: input.validator,

@@ -178,6 +178,8 @@ describe('recipe family – integration', () => {
       { from: 3, to: 4 },
     ]);
 
+    // v1 and v2 documents carry no deprecated field.
+    expect(result.warnings).toEqual([]);
     expect(result.data.version).toBe(4);
     expect(result.data.notes).toBe('NONE');
     expect(result.data.cookbook).toBe('home');
@@ -192,6 +194,7 @@ describe('recipe family – integration', () => {
     const result = recipeRegistry.process(loadFixture('v2.json'));
     expect(result.ok).toBe(true);
     if (!result.ok) return;
+    expect(result.warnings).toEqual([]);
     expect(result.data.notes).toBe('BETA');
     expect(result.meta.appliedMigrations.map((s) => s.to)).toEqual([3, 4]);
   });
@@ -201,14 +204,39 @@ describe('recipe family – integration', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
-    const deprecationWarnings = result.warnings.filter((w) => w.code === 'DEPRECATED_FIELD');
-    // Fixture step 0 has both minMinutes and maxMinutes; step 1 has neither.
-    expect(deprecationWarnings).toHaveLength(2);
-    expect(deprecationWarnings.map((w) => w.path).sort()).toEqual([
-      'steps[0].timing.maxMinutes',
-      'steps[0].timing.minMinutes',
+    // Only the latest schema declares deprecations, so both come from its
+    // walk over the migrated output (S10): stage `migrated`. Fixture step 0
+    // has both minMinutes and maxMinutes; step 1 has neither.
+    expect(result.warnings).toEqual([
+      {
+        severity: 'warning',
+        code: 'DEPRECATED_FIELD',
+        path: 'steps[0].timing.minMinutes',
+        message:
+          'Field "steps[0].timing.minMinutes" is deprecated since version 4 and is scheduled for removal in version 6; use "steps[*].timing.range.min" instead (flattened range fields will be grouped under a single object).',
+        meta: {
+          declaredPath: 'steps[*].timing.minMinutes',
+          sinceVersion: 4,
+          plannedRemovalVersion: 6,
+          replacement: 'steps[*].timing.range.min',
+          reason: 'flattened range fields will be grouped under a single object',
+        },
+        stage: 'migrated',
+      },
+      {
+        severity: 'warning',
+        code: 'DEPRECATED_FIELD',
+        path: 'steps[0].timing.maxMinutes',
+        message:
+          'Field "steps[0].timing.maxMinutes" is deprecated since version 4 and is scheduled for removal in version 6.',
+        meta: {
+          declaredPath: 'steps[*].timing.maxMinutes',
+          sinceVersion: 4,
+          plannedRemovalVersion: 6,
+        },
+        stage: 'migrated',
+      },
     ]);
-    expect(deprecationWarnings[0]?.severity).toBe('warning');
   });
 
   it('returns identity meta when the input is already at the latest version', () => {
@@ -216,6 +244,7 @@ describe('recipe family – integration', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.meta.appliedMigrations).toEqual([]);
+    expect(result.warnings).toEqual([]);
   });
 
   it('rejects a doc whose version field is missing', () => {
@@ -250,7 +279,11 @@ describe('recipe family – integration', () => {
     const result = recipeRegistry.process(malformed);
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.errors.some((e) => e.code.startsWith('ZOD_'))).toBe(true);
-    expect(result.errors.some((e) => e.path === 'year')).toBe(true);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toMatchObject({
+      code: 'ZOD_invalid_type',
+      path: 'year',
+      stage: 'source',
+    });
   });
 });

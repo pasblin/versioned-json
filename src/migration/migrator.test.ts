@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { InvalidRegistryError, MigrationFailedError, MigrationGapError } from '../core/errors.js';
 import { integerVersionComparator } from '../core/versionComparator.js';
@@ -146,5 +146,67 @@ describe('createMigrator', () => {
     expect(migrator.hasFrom(1)).toBe(true);
     expect(migrator.hasFrom(2)).toBe(true);
     expect(migrator.hasFrom(3)).toBe(false);
+  });
+
+  it('detects a chain overshoot before running `up`', () => {
+    const up = vi.fn((doc: object) => doc);
+    const migrator = createMigrator({
+      migrations: [defineMigration({ from: 1, to: 3, up })],
+      comparator: integerVersionComparator,
+    });
+    expect(() => migrator.migrate({}, 1, 2)).toThrow(MigrationGapError);
+    expect(up).not.toHaveBeenCalled();
+  });
+
+  it('rejects an invalid migration endpoint with InvalidRegistryError, not TypeError', () => {
+    const badTo = { from: 1, to: 'two' as unknown as number, up: (d: unknown) => d };
+    const badFrom = { from: -1, to: 2, up: (d: unknown) => d };
+    for (const migration of [badTo, badFrom]) {
+      let thrown: unknown;
+      try {
+        createMigrator({ migrations: [migration], comparator: integerVersionComparator });
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown).toBeInstanceOf(InvalidRegistryError);
+    }
+    expect(() =>
+      createMigrator({ migrations: [badTo], comparator: integerVersionComparator }),
+    ).toThrowError(
+      new InvalidRegistryError('Migration endpoints must be valid versions; got from 1 to "two".'),
+    );
+  });
+
+  it('fails with MigrationFailedError when `up` returns a thenable, without running later steps', () => {
+    const later = vi.fn((doc: object) => doc);
+    const migrator = createMigrator({
+      migrations: [
+        defineMigration({ from: 1, to: 2, up: () => ({ then: () => undefined }) }),
+        defineMigration({ from: 2, to: 3, up: later }),
+      ],
+      comparator: integerVersionComparator,
+    });
+    let thrown: unknown;
+    try {
+      migrator.migrate({}, 1, 3);
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toBeInstanceOf(MigrationFailedError);
+    const err = thrown as MigrationFailedError;
+    expect(err.from).toBe(1);
+    expect(err.to).toBe(2);
+    expect(err.message).toBe(
+      'Migration from version 1 to 2 failed: migrations must be synchronous, but `up` returned a thenable.',
+    );
+    expect(later).not.toHaveBeenCalled();
+  });
+
+  it('keeps accepting plain objects and primitives that are not thenables', () => {
+    const migrator = createMigrator({
+      migrations: [defineMigration({ from: 1, to: 2, up: () => ({ then: 'not a function' }) })],
+      comparator: integerVersionComparator,
+    });
+    expect(migrator.migrate({}, 1, 2).data).toEqual({ then: 'not a function' });
   });
 });

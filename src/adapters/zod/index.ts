@@ -8,42 +8,31 @@
  * @packageDocumentation
  */
 
-import type { ZodIssue, ZodType } from 'zod';
-
 import type { ValidationIssue, ValidationResult } from '../../core/types.js';
+import { formatPath } from '../../schema/path.js';
 import type { ValidatorAdapter } from '../../validation/validatorAdapter.js';
+import type { ZodLikeIssue, ZodLikeSchema } from './zodLike.js';
 
 /**
  * Stable prefix used on every issue code produced by this adapter. Concrete
  * codes look like `'ZOD_invalid_type'`, `'ZOD_custom'`, etc.
  *
+ * Only the PREFIX is stable. The suffix is zod's own issue code, which
+ * differs between majors: zod 3 reports `ZOD_invalid_literal`,
+ * `ZOD_invalid_enum_value` and `ZOD_invalid_string`, where zod 4 (and the
+ * `zod/v4` subpath of zod 3.25) reports `ZOD_invalid_value` and
+ * `ZOD_invalid_format`. Match on the prefix, or pin the suffix to the zod
+ * major you depend on.
+ *
  * @public
  */
 export const ZOD_ISSUE_PREFIX = 'ZOD_' as const;
 
-/**
- * Renders a Zod path (mix of string keys and numeric indices) into the dot /
- * bracket notation used by the rest of the library.
- *
- * @internal
- */
-const formatPath = (path: readonly (string | number)[]): string => {
-  let out = '';
-  for (const seg of path) {
-    if (typeof seg === 'number') {
-      out += `[${String(seg)}]`;
-    } else {
-      out += out.length === 0 ? seg : `.${seg}`;
-    }
-  }
-  return out;
-};
-
-const toValidationIssue = (issue: ZodIssue): ValidationIssue => ({
+const toValidationIssue = (issue: ZodLikeIssue): ValidationIssue => ({
   severity: 'error',
   code: `${ZOD_ISSUE_PREFIX}${issue.code}`,
   message: issue.message,
-  path: formatPath(issue.path as readonly (string | number)[]),
+  path: formatPath(issue.path),
   meta: Object.freeze({ zodIssue: issue }),
 });
 
@@ -64,7 +53,10 @@ const toValidationIssue = (issue: ZodIssue): ValidationIssue => ({
  *
  * - `severity: 'error'`,
  * - `code: 'ZOD_<zod-code>'` (e.g. `'ZOD_invalid_type'`),
- * - `path` rendered in dot/bracket notation,
+ * - `message` copied from the Zod issue,
+ * - `path` rendered in dot/bracket notation by the library's shared path
+ *   formatter (numbers as `[n]`, ambiguous keys quoted as `["a.b"]`, symbols
+ *   via `String()`),
  * - the original Zod issue preserved on `meta.zodIssue` for tooling.
  *
  * @example
@@ -79,7 +71,7 @@ const toValidationIssue = (issue: ZodIssue): ValidationIssue => ({
  *
  * @public
  */
-export const zodAdapter = <T>(schema: ZodType<T>): ValidatorAdapter<T> => ({
+export const zodAdapter = <T>(schema: ZodLikeSchema<T>): ValidatorAdapter<T> => ({
   validate: (input: unknown): ValidationResult<T> => {
     const result = schema.safeParse(input);
     if (result.success) {
@@ -93,8 +85,11 @@ export const zodAdapter = <T>(schema: ZodType<T>): ValidatorAdapter<T> => ({
   },
 });
 
+export type { ZodLikeIssue, ZodLikeSchema } from './zodLike.js';
+
 export {
   assertWriterExact,
   collectUndeclaredPaths,
+  UnsupportedSchemaError,
   WriterExactnessError,
 } from './writerExactness.js';

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { InvalidPathError, parsePath, walkPath } from './path.js';
+import { formatPath, InvalidPathError, parsePath, walkPath } from './path.js';
 
 describe('parsePath', () => {
   it('parses a bare key', () => {
@@ -101,5 +101,109 @@ describe('walkPath', () => {
     // object (or null/undefined) yields no hit instead of crashing.
     expect(walkPath({ foo: { '0': 'x' } }, parsePath('foo[0]'))).toEqual([]);
     expect(walkPath({ foo: null }, parsePath('foo[0]'))).toEqual([]);
+  });
+});
+
+describe('parsePath strictness', () => {
+  it.each([
+    ['a[0]b', 'key glued to a closing bracket'],
+    ['a["x"]b', 'key glued to a quoted bracket'],
+    [' items', 'leading whitespace in a bare key'],
+    ['items ', 'trailing whitespace in a bare key'],
+    ['items[*]. name', 'leading whitespace after a dot'],
+  ])('rejects "%s" (%s)', (input) => {
+    expect(() => parsePath(input)).toThrow(InvalidPathError);
+  });
+
+  it.each(['*', 'a.*.b', 'a.*'])(
+    'rejects the bare "*" key in "%s" and suggests [*] or ["*"]',
+    (input) => {
+      expect(() => parsePath(input)).toThrow(/\[\*\].*\["\*"\]/);
+    },
+  );
+
+  it('accepts interior whitespace in a bare key', () => {
+    expect(parsePath('first name.value')).toEqual([
+      { kind: 'key', name: 'first name' },
+      { kind: 'key', name: 'value' },
+    ]);
+  });
+});
+
+describe('parsePath quoted keys', () => {
+  it('parses a quoted key containing separators', () => {
+    expect(parsePath('["a.b"]')).toEqual([{ kind: 'key', name: 'a.b' }]);
+  });
+
+  it('parses quoted keys between other segments', () => {
+    expect(parsePath('items[*]["x.y"].z')).toEqual([
+      { kind: 'key', name: 'items' },
+      { kind: 'wildcard' },
+      { kind: 'key', name: 'x.y' },
+      { kind: 'key', name: 'z' },
+    ]);
+  });
+
+  it('parses a literal star, an empty key and JSON escapes', () => {
+    expect(parsePath('["*"]')).toEqual([{ kind: 'key', name: '*' }]);
+    expect(parsePath('[""]')).toEqual([{ kind: 'key', name: '' }]);
+    expect(parsePath('["say \\"hi\\""]')).toEqual([{ kind: 'key', name: 'say "hi"' }]);
+    expect(parsePath('["a\\\\b"]')).toEqual([{ kind: 'key', name: 'a\\b' }]);
+  });
+
+  it.each([
+    ['["a"', 'unterminated quoted key'],
+    ['["a]', 'unterminated string'],
+    ['["a" x]', 'garbage after the string'],
+    ['["\\q"]', 'invalid JSON escape'],
+  ])('rejects "%s" (%s)', (input) => {
+    expect(() => parsePath(input)).toThrow(InvalidPathError);
+  });
+});
+
+describe('formatPath', () => {
+  it('renders keys with dots and indices with brackets', () => {
+    expect(formatPath([])).toBe('');
+    expect(formatPath(['a', 'b', 0, 'c'])).toBe('a.b[0].c');
+    expect(formatPath([0, 'x'])).toBe('[0].x');
+    expect(formatPath(['first name'])).toBe('first name');
+  });
+
+  it.each([
+    [['a.b'], '["a.b"]'],
+    [['x', 'a.b'], 'x["a.b"]'],
+    [['*'], '["*"]'],
+    [[''], '[""]'],
+    [[' a'], '[" a"]'],
+    [['a '], '["a "]'],
+    [['a[0]'], '["a[0]"]'],
+    [['q"'], '["q\\""]'],
+  ])('quotes the ambiguous key %j as %s', (segments, expected) => {
+    expect(formatPath(segments)).toBe(expected);
+  });
+
+  it('renders symbols as plain keys', () => {
+    expect(formatPath(['a', Symbol('s')])).toBe('a.Symbol(s)');
+  });
+
+  it.each([
+    ['a', 0, 'b'],
+    ['a.b', 'c'],
+    ['*', 1, ''],
+    ['x', ' y ', 'z[1]'],
+  ])('round-trips %j through parsePath', (...segments) => {
+    const expected = segments.map((s) =>
+      typeof s === 'number' ? { kind: 'index', index: s } : { kind: 'key', name: s },
+    );
+    expect(parsePath(formatPath(segments))).toEqual(expected);
+  });
+});
+
+describe('walkPath with quoted keys', () => {
+  it('matches keys containing dots and reports a quoted concrete path', () => {
+    expect(walkPath({ 'a.b': 1 }, parsePath('["a.b"]'))).toEqual([{ path: '["a.b"]', value: 1 }]);
+    expect(walkPath({ items: [{ 'x.y': 2 }] }, parsePath('items[*]["x.y"]'))).toEqual([
+      { path: 'items[0]["x.y"]', value: 2 },
+    ]);
   });
 });

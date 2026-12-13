@@ -1,0 +1,5 @@
+---
+'@pasblin/versioned-json': patch
+---
+
+Harden the `versioned-json upgrade` CLI. Registries compiled to CommonJS by `tsc` (`exports.default = registry`) now load, and `--registry` also accepts `file://` URLs. A registry that throws while processing a document (a hook, `resolveVersion` or a validator) is reported as `registry threw while processing <input>: <message>` with exit code 2 instead of crashing, and non-`Error` throws print a real message instead of `undefined`. A leading UTF-8 BOM in the input is ignored, a closed pipe on stdout (`| head`) exits quietly with the run's exit code, and an existing regular `--out` file is replaced atomically (temporary file + rename, keeping its permission bits), so a failed run never leaves it truncated. `--out` follows symbolic links, and targets that replacing would alter (devices such as `/dev/stdout`, named pipes, files with other hard links, files owned by another user, read-only files) are written directly, as before, without that guarantee. `--allow-failed` is now documented precisely: a failed document exits 0, writes nothing to stdout or `--out`, and still reports the issues on stderr.

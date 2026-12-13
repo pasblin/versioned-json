@@ -6,26 +6,73 @@
  * {@link ValidationIssue | warning} per *present* deprecated path. Missing
  * fields produce no warning (the user has nothing to migrate).
  *
- * Each descriptor's path is parsed lazily on first use and cached in a
- * `WeakMap` keyed by the descriptor reference, so repeated runs on the same
- * registry never re-parse.
+ * Each descriptor's path is parsed once and cached in a `WeakMap` keyed by
+ * the descriptor reference. `defineSchema` (and `createRegistry`, for
+ * hand-built schemas) parse eagerly, so repeated runs never re-parse and an
+ * invalid path never surfaces inside `process`.
  *
  * @packageDocumentation
  */
 
-import type { ValidationIssue } from '../core/types.js';
+import { InvalidRegistryError } from '../core/errors.js';
+import { renderValue } from '../core/render.js';
+import type { ValidationIssue, Version } from '../core/types.js';
 
 import { DEPRECATED_FIELD_CODE, type DeprecatedField } from './deprecation.js';
 import { parsePath, walkPath, type PathSegment } from './path.js';
 
 const segmentsCache = new WeakMap<DeprecatedField, readonly PathSegment[]>();
 
-const getSegments = (field: DeprecatedField): readonly PathSegment[] => {
+/**
+ * Returns the parsed path of `field`, parsing it at most once per descriptor
+ * reference. Throws `InvalidPathError` for a path outside the grammar.
+ *
+ * @internal
+ */
+export const parseDeprecatedField = (field: DeprecatedField): readonly PathSegment[] => {
   const cached = segmentsCache.get(field);
   if (cached !== undefined) return cached;
   const parsed = parsePath(field.path);
   segmentsCache.set(field, parsed);
   return parsed;
+};
+
+/**
+ * Parses every descriptor of a schema up front (warming the cache the walker
+ * reads) so an invalid path fails when the schema is defined, not while a
+ * document is being processed.
+ *
+ * @throws {@link InvalidRegistryError} whose message embeds the
+ *   `InvalidPathError` message, and whose `cause` is that error.
+ *
+ * @internal
+ */
+export const parseDeprecatedPaths = (
+  version: Version,
+  deprecated: readonly DeprecatedField[],
+): void => {
+  for (const field of deprecated) {
+    // Hand-built schemas (JavaScript) may hold anything here.
+    const entry: unknown = field;
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      typeof (entry as { path?: unknown }).path !== 'string'
+    ) {
+      throw new InvalidRegistryError(
+        `Schema version ${String(version)} declares an invalid deprecated entry: ${renderValue(entry)}; expected an object with a string "path".`,
+      );
+    }
+    try {
+      parseDeprecatedField(field);
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      throw new InvalidRegistryError(
+        `Schema version ${String(version)} declares an invalid deprecated path: ${reason}`,
+        { cause },
+      );
+    }
+  }
 };
 
 const buildMessage = (field: DeprecatedField, resolvedPath: string): string => {
@@ -83,7 +130,7 @@ export const collectDeprecationWarnings = (
 
   const issues: ValidationIssue[] = [];
   for (const field of deprecated) {
-    const segments = getSegments(field);
+    const segments = parseDeprecatedField(field);
     const hits = walkPath(doc, segments);
     for (const hit of hits) {
       issues.push({

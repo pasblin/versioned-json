@@ -9,8 +9,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The checks CI runs, in an unprivileged job: typecheck, lint, tests with the
+  # coverage thresholds, and the packed-tarball smoke test. The smoke test
+  # installs packages outside the lockfile, so it never runs next to the
+  # publishing credentials of the release job.
+  gate:
+    name: Release gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test with coverage thresholds
+        run: npm run test:coverage
+
+      # The smoke test needs `dist/`. This build is only checked, never
+      # published: the release job builds its own.
+      - name: Build
+        run: npm run build
+
+      - name: Smoke test the packed tarball
+        run: npm run smoke
+
   release:
     name: Release
+    needs: gate
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -33,9 +73,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build
-        run: npm run build
-
+      # The package is built exactly once in this job, by the `prepublishOnly`
+      # script when `changeset publish` runs `npm publish`; nothing is built
+      # when the action only opens the version PR.
       - name: Create Release Pull Request or Publish to npm
         uses: changesets/action@v2
         # The action authenticates to GitHub with its github-token input, which defaults to

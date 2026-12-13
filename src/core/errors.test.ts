@@ -88,4 +88,66 @@ describe('core/errors', () => {
     expect(new UnsupportedLegacyVersionError(1, 3).minSupportedVersion).toBe(3);
     expect(new MigrationGapError(2, 3).missingTo).toBe(3);
   });
+
+  it('ValidationFailedError carries errors, warnings and meta, and names the first issue', () => {
+    const issues = [
+      { severity: 'error' as const, code: 'ZOD_invalid_type', message: 'bad year', path: 'year' },
+      { severity: 'error' as const, code: 'OTHER', message: 'other', path: '' },
+    ];
+    const warnings = [{ severity: 'warning' as const, code: 'W', message: 'w', path: '' }];
+    const err = new ValidationFailedError(issues, { warnings, meta: { detectedVersion: 1 } });
+    expect(err.issues).toBe(issues);
+    expect(err.errors).toBe(issues);
+    expect(err.warnings).toBe(warnings);
+    expect(err.meta).toEqual({ detectedVersion: 1 });
+    expect(err.code).toBe(ErrorCode.ValidationFailed);
+    expect(err.message).toBe('Validation produced 2 error(s); first: [ZOD_invalid_type] bad year');
+  });
+
+  it('ValidationFailedError defaults warnings and meta to empty', () => {
+    const err = new ValidationFailedError([]);
+    expect(err.warnings).toEqual([]);
+    expect(err.meta).toEqual({});
+    expect(err.message).toBe('Validation produced 0 error(s).');
+  });
+
+  it('the four version errors are ValidationFailedErrors and keep their direct-construction shape', () => {
+    const cases: VersionedJsonError[] = [
+      new MissingVersionError('version'),
+      new UnknownVersionError(7),
+      new FutureVersionError(9, 4),
+      new UnsupportedLegacyVersionError(1, 3),
+    ];
+    for (const error of cases) {
+      expect(error).toBeInstanceOf(ValidationFailedError);
+      expect(error).toBeInstanceOf(VersionedJsonError);
+    }
+    const missing = new MissingVersionError('version');
+    expect(missing.message).toBe('Document does not contain the required version field "version".');
+    expect(missing.versionField).toBe('version');
+    expect(missing.issues).toEqual([
+      {
+        severity: 'error',
+        code: ErrorCode.MissingVersion,
+        message: 'Document does not contain the required version field "version".',
+        path: '',
+      },
+    ]);
+  });
+
+  it('the version errors accept the issues of a failed run', () => {
+    const issue = {
+      severity: 'error' as const,
+      code: ErrorCode.FutureVersion,
+      message: 'Detected version 9 is newer than the latest supported version 4.',
+      path: '',
+    };
+    const err = new FutureVersionError(9, 4, { issues: [issue], meta: { detectedVersion: 9 } });
+    expect(err.errors).toEqual([issue]);
+    expect(err.meta).toEqual({ detectedVersion: 9 });
+    expect(err.message).toBe(
+      `Validation produced 1 error(s); first: [FUTURE_VERSION] ${issue.message}`,
+    );
+    expect(err.latestVersion).toBe(4);
+  });
 });

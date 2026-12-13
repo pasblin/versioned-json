@@ -1,3 +1,5 @@
+import { posix } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { defineMigration } from '../migration/migration.js';
@@ -82,6 +84,7 @@ const makeDeps = (
   files: Record<string, string>,
   modules: Record<string, unknown> = {},
   stdin = '',
+  resolvePath: (path: string) => string = (path) => path,
 ): { deps: UpgradeDeps; io: CollectedIO } => {
   const io: CollectedIO = {
     stdout: [],
@@ -112,11 +115,19 @@ const makeDeps = (
       }
       return Promise.resolve(mod);
     },
-    // Stub: treat every path as already absolute for the tests.
-    resolvePath: (path) => path,
+    // Defaults to treating every path as already absolute; tests that care
+    // about real resolution pass their own resolver.
+    resolvePath,
   };
   return { deps, io };
 };
+
+// Rejects with an arbitrary (non-Error) value, as user code is free to throw.
+const rejectWith = (value: unknown): Promise<never> =>
+  new Promise((_resolve, reject) => {
+    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+    reject(value);
+  });
 
 // ---------------------------------------------------------------------------
 
@@ -141,7 +152,9 @@ describe('parseUpgradeArgs', () => {
   });
 
   it('rejects unknown flags (strict mode)', () => {
-    expect(() => parseUpgradeArgs(['--registry', 'r.js', '--bogus', 'doc.json'])).toThrow();
+    expect(() => parseUpgradeArgs(['--registry', 'r.js', '--bogus', 'doc.json'])).toThrow(
+      /Unknown option '--bogus'/,
+    );
   });
 
   it('parses every supported option', () => {
@@ -178,10 +191,36 @@ describe('pickRegistry', () => {
     expect(pickRegistry({ registry: reg })).toBe(reg);
   });
 
+  it('prefers `default` over `registry` when both are registries', () => {
+    const first = buildRegistry()['default'];
+    const second = buildRegistry()['default'];
+    expect(pickRegistry({ default: first, registry: second })).toBe(first);
+    expect(pickRegistry({ registry: second, default: first })).toBe(first);
+  });
+
+  it('unwraps a tsc-compiled CommonJS default export (`default.default`)', () => {
+    const reg = buildRegistry()['default'];
+    expect(pickRegistry({ default: { __esModule: true, default: reg } })).toBe(reg);
+  });
+
+  it('unwraps a CommonJS `exports.registry` (`default.registry`)', () => {
+    const reg = buildRegistry()['default'];
+    expect(pickRegistry({ default: { __esModule: true, registry: reg } })).toBe(reg);
+  });
+
+  it('keeps the order default, registry, default.default, default.registry', () => {
+    const [a, b, c, d] = [1, 2, 3, 4].map(() => buildRegistry()['default']);
+    expect(pickRegistry({ default: { default: c, registry: d }, registry: b })).toBe(b);
+    expect(pickRegistry({ default: { default: c, registry: d } })).toBe(c);
+    expect(pickRegistry({ default: { registry: d } })).toBe(d);
+    expect(pickRegistry({ default: a, registry: b })).toBe(a);
+  });
+
   it('returns null when no recognisable export is present', () => {
     expect(pickRegistry({})).toBeNull();
     expect(pickRegistry(null)).toBeNull();
     expect(pickRegistry({ default: { wrong: true } })).toBeNull();
+    expect(pickRegistry({ default: { default: { wrong: true } } })).toBeNull();
   });
 });
 
@@ -220,6 +259,124 @@ describe('runUpgrade – happy path', () => {
     const written = io.files.get('out.json');
     expect(written).toBeDefined();
     expect(written?.includes('\n  ')).toBe(true);
+  });
+
+  it('writes compact JSON plus exactly one trailing newline by default', async () => {
+    const { deps, io } = makeDeps(
+      { 'doc.json': JSON.stringify({ version: 1, title: 'x' }) },
+      { 'registry.js': buildRegistry() },
+    );
+    const code = await runUpgrade(['--registry', 'registry.js', '--quiet', 'doc.json'], deps);
+    expect(code).toBe(UpgradeExitCode.Ok);
+    expect(io.stdout.join('')).toBe('{"version":2,"title":"x","tags":[]}\n');
+    expect(io.stderr.join('')).toBe('');
+  });
+
+  it('pretty-prints with exactly 2 spaces and a trailing newline on --pretty', async () => {
+    const { deps, io } = makeDeps(
+      { 'doc.json': JSON.stringify({ version: 1, title: 'x' }) },
+      { 'registry.js': buildRegistry() },
+    );
+    const code = await runUpgrade(
+      ['--registry', 'registry.js', '--quiet', '--pretty', 'doc.json'],
+      deps,
+    );
+    expect(code).toBe(UpgradeExitCode.Ok);
+    expect(io.stdout.join('')).toBe('{\n  "version": 2,\n  "title": "x",\n  "tags": []\n}\n');
+  });
+
+  it('writes the exact serialised document (with trailing newline) to --out', async () => {
+    const { deps, io } = makeDeps(
+      { 'doc.json': JSON.stringify({ version: 1, title: 'x' }) },
+      { 'registry.js': buildRegistry() },
+    );
+    await runUpgrade(
+      ['--registry', 'registry.js', '--quiet', '--out', 'out.json', '--pretty', 'doc.json'],
+      deps,
+    );
+    expect(io.stdout.join('')).toBe('');
+    expect([...io.files.entries()]).toEqual([
+      ['out.json', '{\n  "version": 2,\n  "title": "x",\n  "tags": []\n}\n'],
+    ]);
+  });
+
+  it('resolves the registry, input and --out paths through resolvePath', async () => {
+    const resolveFromCwd = (path: string): string => posix.resolve('/work/dir', path);
+    const imported: string[] = [];
+    const base = makeDeps(
+      { '/work/dir/in/doc.json': JSON.stringify({ version: 1, title: 'x' }) },
+      { '/work/dir/lib/registry.js': buildRegistry() },
+      '',
+      resolveFromCwd,
+    );
+    const deps: UpgradeDeps = {
+      ...base.deps,
+      importModule: (specifier) => {
+        imported.push(specifier);
+        return base.deps.importModule(specifier);
+      },
+    };
+    const code = await runUpgrade(
+      ['--registry', 'lib/registry.js', '--quiet', '--out', 'res/out.json', 'in/doc.json'],
+      deps,
+    );
+    expect(code).toBe(UpgradeExitCode.Ok);
+    expect(imported).toEqual(['/work/dir/lib/registry.js']);
+    expect([...base.io.files.keys()]).toEqual(['/work/dir/res/out.json']);
+  });
+
+  it('passes a file:// --registry URL to importModule unchanged', async () => {
+    const url = 'file:///abs/lib/registry.js';
+    const imported: string[] = [];
+    const base = makeDeps(
+      { 'doc.json': JSON.stringify({ version: 1, title: 'x' }) },
+      { [url]: buildRegistry() },
+      '',
+      (path) => posix.resolve('/work/dir', path),
+    );
+    const deps: UpgradeDeps = {
+      ...base.deps,
+      readFile: (path) => base.deps.readFile(path.replace('/work/dir/', '')),
+      importModule: (specifier) => {
+        imported.push(specifier);
+        return base.deps.importModule(specifier);
+      },
+    };
+    const code = await runUpgrade(['--registry', url, '--quiet', 'doc.json'], deps);
+    expect(code).toBe(UpgradeExitCode.Ok);
+    expect(imported).toEqual([url]);
+  });
+
+  it('strips a leading UTF-8 BOM from file input', async () => {
+    const { deps, io } = makeDeps(
+      { 'doc.json': `\uFEFF${JSON.stringify({ version: 1, title: 'x' })}` },
+      { 'registry.js': buildRegistry() },
+    );
+    const code = await runUpgrade(['--registry', 'registry.js', '--quiet', 'doc.json'], deps);
+    expect(code).toBe(UpgradeExitCode.Ok);
+    expect(io.stdout.join('')).toBe('{"version":2,"title":"x","tags":[]}\n');
+  });
+
+  it('strips a leading UTF-8 BOM from stdin input', async () => {
+    const { deps, io } = makeDeps(
+      {},
+      { 'registry.js': buildRegistry() },
+      `\uFEFF${JSON.stringify({ version: 1, title: 'piped' })}`,
+    );
+    const code = await runUpgrade(['--registry', 'registry.js', '--quiet', '-'], deps);
+    expect(code).toBe(UpgradeExitCode.Ok);
+    expect(io.stdout.join('')).toBe('{"version":2,"title":"piped","tags":[]}\n');
+  });
+
+  it('loads a tsc-compiled CommonJS default export end to end', async () => {
+    const reg = buildRegistry()['default'];
+    const { deps, io } = makeDeps(
+      { 'doc.json': JSON.stringify({ version: 1, title: 'x' }) },
+      { 'registry.js': { default: { __esModule: true, default: reg } } },
+    );
+    const code = await runUpgrade(['--registry', 'registry.js', '--quiet', 'doc.json'], deps);
+    expect(code).toBe(UpgradeExitCode.Ok);
+    expect(io.stdout.join('')).toBe('{"version":2,"title":"x","tags":[]}\n');
   });
 
   it('reads from stdin when input is "-"', async () => {
@@ -317,16 +474,150 @@ describe('runUpgrade – failure modes', () => {
     expect(stderr).toMatch(/detected=2 target=2/);
   });
 
-  it('still exits 0 with --allow-failed even when the document fails', async () => {
-    const { deps } = makeDeps(
+  it('--allow-failed: failed document exits 0 with empty stdout, no --out write, issues on stderr', async () => {
+    const { deps, io } = makeDeps(
       { 'doc.json': JSON.stringify({ version: 2 }) },
       { 'registry.js': buildRegistry() },
     );
     const code = await runUpgrade(
-      ['--registry', 'registry.js', '--allow-failed', 'doc.json'],
+      ['--registry', 'registry.js', '--allow-failed', '--out', 'out.json', 'doc.json'],
       deps,
     );
     expect(code).toBe(UpgradeExitCode.Ok);
+    expect(io.stdout).toEqual([]);
+    expect(io.files.size).toBe(0);
+    expect(io.stderr.join('')).toContain('error [BAD_TITLE] title: title required\n');
+  });
+
+  it('--allow-failed without --out also writes nothing to stdout', async () => {
+    const { deps, io } = makeDeps(
+      { 'doc.json': JSON.stringify({ version: 2 }) },
+      { 'registry.js': buildRegistry() },
+    );
+    const code = await runUpgrade(
+      ['--registry', 'registry.js', '--allow-failed', '--pretty', 'doc.json'],
+      deps,
+    );
+    expect(code).toBe(UpgradeExitCode.Ok);
+    expect(io.stdout).toEqual([]);
+    expect(io.files.size).toBe(0);
+  });
+
+  it('a failed document never touches --out (default exit code 1)', async () => {
+    const { deps, io } = makeDeps(
+      { 'doc.json': JSON.stringify({ version: 2 }) },
+      { 'registry.js': buildRegistry() },
+    );
+    const code = await runUpgrade(
+      ['--registry', 'registry.js', '--out', 'out.json', 'doc.json'],
+      deps,
+    );
+    expect(code).toBe(UpgradeExitCode.DocumentFailed);
+    expect(io.stdout).toEqual([]);
+    expect(io.files.size).toBe(0);
+  });
+
+  it('documents the exact --allow-failed semantics in --help', async () => {
+    const { deps, io } = makeDeps({}, {});
+    await runUpgrade(['--help'], deps);
+    const help = io.stdout.join('');
+    expect(help).toContain('--allow-failed');
+    expect(help.replace(/\s+/g, ' ')).toContain(
+      '--allow-failed Exit 0 even when the document fails validation or migration. ' +
+        'Nothing is written to stdout or --out; the issues are still reported on stderr.',
+    );
+    expect(help).toContain('--registry <path>   Required. Path or file:// URL');
+  });
+
+  it('prints a readable message for non-Error throws (never "undefined")', async () => {
+    const importFails = makeDeps({ 'doc.json': '{}' }, {});
+    const code1 = await runUpgrade(['--registry', 'r.js', 'doc.json'], {
+      ...importFails.deps,
+      importModule: () => rejectWith('boom string'),
+    });
+    expect(code1).toBe(UpgradeExitCode.Misuse);
+    expect(importFails.io.stderr.join('')).toBe(
+      'Failed to load registry from "r.js": boom string\n',
+    );
+
+    const readFails = makeDeps({}, { 'r.js': buildRegistry() });
+    const code2 = await runUpgrade(['--registry', 'r.js', 'doc.json'], {
+      ...readFails.deps,
+      readFile: () => rejectWith(undefined),
+    });
+    expect(code2).toBe(UpgradeExitCode.Misuse);
+    expect(readFails.io.stderr.join('')).toBe('Failed to read input "doc.json": unknown error\n');
+
+    const writeFails = makeDeps(
+      { 'doc.json': JSON.stringify({ version: 1, title: 'x' }) },
+      { 'r.js': buildRegistry() },
+    );
+    const code3 = await runUpgrade(
+      ['--registry', 'r.js', '--quiet', '--out', 'o.json', 'doc.json'],
+      {
+        ...writeFails.deps,
+        writeFile: () => rejectWith({ code: 'EACCES' }),
+      },
+    );
+    expect(code3).toBe(UpgradeExitCode.Misuse);
+    expect(writeFails.io.stderr.join('')).toBe(
+      'Failed to write output "o.json": {"code":"EACCES"}\n',
+    );
+  });
+
+  it('exits 2 with a clear message when registry.process throws an Error', async () => {
+    const { deps, io } = makeDeps(
+      { 'doc.json': '{"version":1}' },
+      {
+        'registry.js': {
+          default: {
+            process: () => {
+              const err = new Error('hook exploded');
+              err.stack = [
+                'Error: hook exploded',
+                '    at onMigration (file:///app/registry.js:3:9)',
+                '    at process (file:///app/registry.js:7:5)',
+              ].join('\n');
+              throw err;
+            },
+          },
+        },
+      },
+    );
+    const code = await runUpgrade(
+      ['--registry', 'registry.js', '--out', 'out.json', 'doc.json'],
+      deps,
+    );
+    expect(code).toBe(UpgradeExitCode.Misuse);
+    // The stack frames follow the message so the failing hook can be found.
+    expect(io.stderr.join('')).toBe(
+      'registry threw while processing "doc.json": hook exploded\n' +
+        '    at onMigration (file:///app/registry.js:3:9)\n' +
+        '    at process (file:///app/registry.js:7:5)\n',
+    );
+    expect(io.stdout).toEqual([]);
+    expect(io.files.size).toBe(0);
+  });
+
+  it('exits 2 when registry.process throws a non-Error value (stdin input)', async () => {
+    const { deps, io } = makeDeps(
+      {},
+      {
+        'registry.js': {
+          default: {
+            process: () => {
+              // eslint-disable-next-line @typescript-eslint/only-throw-error
+              throw 'plain string';
+            },
+          },
+        },
+      },
+      '{}',
+    );
+    const code = await runUpgrade(['--registry', 'registry.js', '-'], deps);
+    expect(code).toBe(UpgradeExitCode.Misuse);
+    expect(io.stderr.join('')).toBe('registry threw while processing stdin: plain string\n');
+    expect(io.stdout).toEqual([]);
   });
 
   it('suppresses the meta summary on failure when --quiet is set', async () => {
