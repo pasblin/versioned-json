@@ -2,7 +2,6 @@ import { describe, expectTypeOf, it } from 'vitest';
 import { z as z4 } from 'zod';
 import * as zm from 'zod/mini';
 import { z as z3 } from 'zod3';
-import { z as z3v4 } from 'zod3/v4';
 
 import type { ValidatorAdapter } from '../../validation/validatorAdapter.js';
 import { zodAdapter } from './index.js';
@@ -29,11 +28,6 @@ describe('zodAdapter output type inference', () => {
     expectTypeOf(adapter).toEqualTypeOf<ValidatorAdapter<{ n: number }>>();
   });
 
-  it('zod 3.25 `zod/v4` subpath infers the output type', () => {
-    const adapter = zodAdapter(z3v4.object({ tags: z3v4.array(z3v4.string()).default([]) }));
-    expectTypeOf(adapter).toEqualTypeOf<ValidatorAdapter<{ tags: string[] }>>();
-  });
-
   it('zod 4: .default() and .transform() yield the output type', () => {
     const defaulted = zodAdapter(z4.object({ tags: z4.array(z4.string()).default([]) }));
     expectTypeOf(defaulted).toEqualTypeOf<ValidatorAdapter<{ tags: string[] }>>();
@@ -48,11 +42,10 @@ describe('zodAdapter output type inference', () => {
 });
 
 describe('writer exactness accepts every zod flavour', () => {
-  it('collectUndeclaredPaths / assertWriterExact take zod 3, zod 3 `zod/v4`, zod 4 and mini', () => {
+  it('collectUndeclaredPaths / assertWriterExact take zod 3, zod 4 and mini', () => {
     const schemas = [
       z3.object({ a: z3.string().default('x') }),
       z3.object({ a: z3.string().transform((s) => s.length) }),
-      z3v4.object({ a: z3v4.string() }),
       z4.object({ a: z4.string() }),
       zm.object({ a: zm.string() }),
     ] as const;

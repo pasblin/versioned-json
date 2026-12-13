@@ -20,7 +20,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
@@ -35,7 +35,9 @@ const ZOD3_SPEC = 'zod@3.25';
 // Helpers
 // ---------------------------------------------------------------------------
 
-const quote = (arg) => (/[\s"]/.test(arg) ? `"${arg.replaceAll('"', '\\"')}"` : arg);
+// Under cmd.exe (win32 shell) `^`, `&`, `|`, `<`, `>`, `(`, `)` and `%` are special; double
+// quotes make them literal, so quote any argument containing one (e.g. `zod@^4.6.7`).
+const quote = (arg) => (/[\s"^&|<>()%]/.test(arg) ? `"${arg.replaceAll('"', '\\"')}"` : arg);
 
 /** Runs a command synchronously and returns its captured output. */
 const run = (command, args, { cwd, input, shell = false } = {}) => {
@@ -205,11 +207,18 @@ const main = async () => {
 
     const packDir = join(tmp, 'pack');
     await mkdir(packDir);
-    const pack = mustSucceed(
+    // stdout is not parsed: lifecycle output (e.g. `prepare`) can precede npm's own output
+    // on some npm versions, so read the produced tarball name from the directory instead.
+    mustSucceed(
       'npm pack',
-      npm(['pack', '--ignore-scripts', '--json', '--pack-destination', packDir], repoRoot),
+      npm(['pack', '--ignore-scripts', '--pack-destination', packDir], repoRoot),
     );
-    const tarball = join(packDir, JSON.parse(pack.stdout)[0].filename);
+    const tarballs = (await readdir(packDir)).filter((name) => name.endsWith('.tgz'));
+    assert(
+      tarballs.length === 1,
+      `expected exactly one tarball in ${packDir}, got: ${tarballs.join(', ')}`,
+    );
+    const tarball = join(packDir, tarballs[0]);
 
     // Main consumer: tarball + zod 4 + TypeScript. The cjs/ and esm/ projects
     // are sub-folders so they share its node_modules; their own package.json
@@ -320,11 +329,16 @@ const main = async () => {
         'out.json has unexpected content',
       );
     });
-    await check('d4. CLI exits 1 on an invalid document', () => {
+    await check('d4. CLI exits 1 on an invalid document and reports the issue', () => {
       const result = upgrade(['invalid.json']);
       assert(
         result.status === 1,
         `expected exit 1, got ${String(result.status)}:\n${result.stderr}`,
+      );
+      // A missing CLI file would also exit non-zero; require the registry's own issue.
+      assert(
+        result.stderr.includes('BAD_DOC'),
+        `stderr should report the BAD_DOC issue, got:\n${result.stderr}`,
       );
     });
     await check('d5. CLI exits 2 on a bad flag', () => {

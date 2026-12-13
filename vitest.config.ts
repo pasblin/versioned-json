@@ -11,6 +11,8 @@ export default defineConfig({
       include: ['src/**/*.ts'],
       exclude: [
         'src/**/*.{test,spec}.ts',
+        // Shared suites imported by several test files (one per zod dialect).
+        'src/**/*.testkit.ts',
         'src/__tests__/**',
         // Pure re-export barrel and type-only declarations have no runtime
         // statements to cover.
@@ -21,12 +23,12 @@ export default defineConfig({
         // (scripts/smoke.mjs), which CI runs.
         'src/cli/index.ts',
       ],
-      // Set just below the measured values (97.3 / 95.3 / 98.8 / 98.3) so a
-      // coverage regression fails `npm run test:coverage` in CI.
+      // Measured: 97.1 / 93.6 / 99.1 / 98.2 (statements / branches / functions / lines).
+      // Set a little below so a coverage regression fails `npm run test:coverage` in CI.
       thresholds: {
         statements: 95,
-        branches: 92,
-        functions: 96,
+        branches: 91,
+        functions: 97,
         lines: 96,
       },
     },
