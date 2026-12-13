@@ -41,11 +41,11 @@ export interface UpgradeDeps {
   /** Reads a UTF-8 text file. Reject with `code === 'ENOENT'` for missing. */
   readonly readFile: (path: string) => Promise<string>;
   /**
-   * Writes a UTF-8 text file (overwriting). The Node wiring writes a regular
-   * file atomically (temp file + rename), so a failure never leaves a
-   * half-written `--out`; it follows symbolic links and writes directly to
-   * targets that replacing would alter (devices, named pipes, hard-linked,
-   * foreign-owned or read-only files).
+   * Writes a UTF-8 text file (overwriting). The Node wiring replaces a regular
+   * file atomically (temp file + rename), so a failure never leaves it
+   * half-written; it follows symbolic links and writes directly, without that
+   * guarantee, to targets that replacing would alter (devices, named pipes,
+   * hard-linked, foreign-owned or read-only files).
    */
   readonly writeFile: (path: string, data: string) => Promise<void>;
   /** Reads stdin to end as UTF-8 text. */

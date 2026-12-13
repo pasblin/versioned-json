@@ -904,6 +904,9 @@ Options:
   not a regular file (`/dev/stdout`, a named pipe), a file with other hard
   links, a file owned by another user and a read-only file are written
   directly, as a plain write would (a read-only file fails with `EACCES`).
+  A direct write is not atomic: if it fails partway (a full disk), the file
+  can be left truncated, so keep a copy before upgrading such a file in
+  place.
 - `--pretty` — pretty-print the JSON output (2 spaces).
 - `--quiet` — suppress warnings on stderr.
 - `--allow-failed` — exit `0` even when the document fails validation or

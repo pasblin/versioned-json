@@ -26,9 +26,10 @@ const isMissing = (e: unknown): boolean =>
   typeof e === 'object' && e !== null && (e as NodeJS.ErrnoException).code === 'ENOENT';
 
 /**
- * Whether renaming a new file over the regular file `target` keeps what a
- * plain overwrite keeps: no other hard link would be detached, the owner
- * would not change, and this process may write the file at all.
+ * Whether `target` may be replaced by renaming a new file over it. Checks
+ * three things only: it has no other hard link (they would be detached), it
+ * is owned by this process's user (the owner would change), and this
+ * process may write it (a read-only file must fail, as a plain write does).
  */
 const canReplace = async (target: string, existing: Stats): Promise<boolean> => {
   if (existing.nlink > 1) return false;
@@ -41,10 +42,11 @@ const canReplace = async (target: string, existing: Stats): Promise<boolean> => 
 };
 
 /**
- * Writes `data` to `path` atomically: the content goes to a temporary file in
- * the same directory (same filesystem, so `rename` is atomic) and is renamed
- * over the target. Readers never observe a half-written file, and a failure
- * leaves any existing target untouched. The temp file is removed on failure.
+ * Writes `data` to `path`, atomically when it can: the content goes to a
+ * temporary file in the same directory (same filesystem, so `rename` is
+ * atomic) and is renamed over the target. Readers never observe a
+ * half-written file, and a failure leaves an existing target untouched. The
+ * temp file is removed on failure.
  * An existing target keeps its permission bits, and the temp file is created
  * with them, so a restricted target is never readable through it.
  *
@@ -57,6 +59,9 @@ const canReplace = async (target: string, existing: Stats): Promise<boolean> => 
  *   directly too: one with other hard links, one owned by another user
  *   (replacing it would change its owner), and one this process may not
  *   write (the write fails with `EACCES`, as a plain `writeFile` would).
+ *
+ * A direct write is not atomic: if it fails partway (a full disk, a killed
+ * process), the target can be left truncated, as with any plain write.
  *
  * @internal
  */

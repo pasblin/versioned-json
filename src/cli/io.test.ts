@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createNodeDeps, ignoreEpipe, writeFileAtomic } from './io.js';
 import { runUpgrade, UpgradeExitCode } from './upgrade.js';
@@ -143,6 +143,28 @@ describe('writeFileAtomic', () => {
       expect(await readFile(other, 'utf-8')).toBe('new');
       expect((await stat(target)).nlink).toBe(2);
       expect((await readdir(dir)).sort()).toEqual(['other.json', 'out.json']);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'writes in place when the target is owned by another user, so the file keeps its owner',
+    async () => {
+      const target = join(dir, 'out.json');
+      await writeFile(target, 'old');
+      const before = await stat(target);
+      // Pretend to run as another user instead of needing root to chown.
+      const getuid = vi
+        .spyOn(process as Required<typeof process>, 'getuid')
+        .mockReturnValue(before.uid + 1);
+      try {
+        await writeFileAtomic(target, 'new');
+      } finally {
+        getuid.mockRestore();
+      }
+      expect(await readFile(target, 'utf-8')).toBe('new');
+      // Same inode: the file was written, not replaced, so its owner stays.
+      expect((await stat(target)).ino).toBe(before.ino);
+      expect(await readdir(dir)).toEqual(['out.json']);
     },
   );
 
