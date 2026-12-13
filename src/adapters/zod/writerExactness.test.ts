@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { ZodType } from 'zod';
 import { z as z4 } from 'zod';
+import * as zm from 'zod/mini';
 import { z as z3 } from 'zod3';
+import { z as z3v4 } from 'zod3/v4';
 
 import {
   assertWriterExact,
   collectUndeclaredPaths,
+  UnsupportedSchemaError,
   WriterExactnessError,
 } from './writerExactness.js';
 
@@ -26,6 +29,7 @@ interface Dialect {
 const dialects: readonly Dialect[] = [
   { name: 'zod 4', z: z4, loose: (shape) => (z4 as any).looseObject(shape) },
   { name: 'zod 3', z: z3, loose: (shape) => (z3 as any).object(shape).passthrough() },
+  { name: 'zod 3.25 zod/v4', z: z3v4, loose: (shape) => (z3v4 as any).looseObject(shape) },
 ];
 
 describe.each(dialects)('collectUndeclaredPaths ($name)', ({ z, loose }) => {
@@ -171,5 +175,210 @@ describe.each(dialects)('assertWriterExact ($name)', ({ z }) => {
     expect(() =>
       assertWriterExact(schema, { title: 't', extra: 1 }, 'export', false),
     ).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Constructs the walker must see through. Each one is exercised at the root,
+// inside a nested field and inside an array element.
+// ---------------------------------------------------------------------------
+
+interface Construct {
+  readonly name: string;
+  /** Builds a schema whose carrier is `z.object({ id: number })`. */
+  readonly build: (z: any) => ZodType;
+}
+
+const expectSeenThrough = (z: any, build: (z: any) => ZodType): void => {
+  const target = build(z);
+  expect(collectUndeclaredPaths(target, { id: 1, rogue: 1 })).toEqual(['rogue']);
+  expect(collectUndeclaredPaths(target, { id: 1 })).toEqual([]);
+
+  const nested = z.object({ inner: build(z) }) as ZodType;
+  expect(collectUndeclaredPaths(nested, { inner: { id: 1, rogue: 1 } })).toEqual(['inner.rogue']);
+
+  const inArray = z.object({ items: z.array(build(z)) }) as ZodType;
+  expect(collectUndeclaredPaths(inArray, { items: [{ id: 1 }, { id: 2, rogue: 1 }] })).toEqual([
+    'items[1].rogue',
+  ]);
+};
+
+const item = (z: any): any => z.object({ id: z.number() });
+
+describe('constructs seen through (zod 3)', () => {
+  const constructs: readonly Construct[] = [
+    { name: '.refine()', build: (z) => item(z).refine(() => true) },
+    { name: '.superRefine()', build: (z) => item(z).superRefine(() => undefined) },
+    { name: '.brand()', build: (z) => item(z).brand('Item') },
+    { name: 'z.lazy()', build: (z) => z.lazy(() => item(z)) },
+    {
+      name: 'refine inside brand inside optional',
+      build: (z) =>
+        item(z)
+          .refine(() => true)
+          .brand('I')
+          .optional(),
+    },
+  ];
+  it.each(constructs)('$name', ({ build }) => {
+    expectSeenThrough(z3, build);
+  });
+});
+
+describe.each([
+  { name: 'zod 4', z: z4 },
+  { name: 'zod 3.25 zod/v4', z: z3v4 },
+])('constructs seen through ($name)', ({ z: zRaw }) => {
+  const z = zRaw as any;
+  const constructs: readonly Construct[] = [
+    { name: '.refine()', build: (zz) => item(zz).refine(() => true) },
+    { name: '.brand()', build: (zz) => item(zz).brand('Item') },
+    { name: 'z.lazy()', build: (zz) => zz.lazy(() => item(zz)) },
+    { name: 'nonoptional', build: (zz) => item(zz).optional().nonoptional() },
+    { name: 'prefault', build: (zz) => item(zz).prefault({ id: 0 }) },
+    {
+      name: 'nested discriminated union',
+      build: (zz) =>
+        zz.discriminatedUnion('kind', [
+          zz.discriminatedUnion('kind', [
+            zz.object({ kind: zz.literal('a'), id: zz.number() }),
+            zz.object({ kind: zz.literal('b'), id: zz.number() }),
+          ]),
+          zz.object({ kind: zz.literal('c'), id: zz.number() }),
+        ]),
+    },
+  ];
+  it.each(constructs)('$name', ({ name, build }) => {
+    if (name === 'nested discriminated union') {
+      const target = build(z);
+      expect(collectUndeclaredPaths(target, { kind: 'b', id: 1, rogue: 1 })).toEqual(['rogue']);
+      expect(collectUndeclaredPaths(target, { kind: 'c', id: 1, rogue: 1 })).toEqual(['rogue']);
+      expect(collectUndeclaredPaths(target, { kind: 'a', id: 1 })).toEqual([]);
+      const inArray = z.object({ items: z.array(build(z)) }) as ZodType;
+      expect(
+        collectUndeclaredPaths(inArray, {
+          items: [
+            { kind: 'a', id: 1 },
+            { kind: 'b', id: 2, rogue: 1 },
+          ],
+        }),
+      ).toEqual(['items[1].rogue']);
+      return;
+    }
+    expectSeenThrough(z, build);
+  });
+});
+
+describe('zod/mini schemas (introspected through _zod.def)', () => {
+  const m = zm as any;
+  const mini = { ...m, object: m.object, array: m.array };
+  const constructs: readonly Construct[] = [
+    { name: 'object', build: (z) => item(z) },
+    { name: 'optional', build: (z) => z.optional(item(z)) },
+    { name: 'nullable', build: (z) => z.nullable(item(z)) },
+    { name: 'default', build: (z) => z._default(item(z), { id: 0 }) },
+    { name: 'prefault', build: (z) => z.prefault(item(z), { id: 0 }) },
+    { name: 'nonoptional', build: (z) => z.nonoptional(z.optional(item(z))) },
+    { name: 'lazy', build: (z) => z.lazy(() => item(z)) },
+  ];
+  it.each(constructs)('$name', ({ build }) => {
+    expectSeenThrough(mini, build);
+  });
+
+  it('treats looseObject as undeclared keys and recurses through records and unions', () => {
+    const schema = m.object({
+      loose: m.looseObject({ id: m.number() }),
+      byId: m.record(m.string(), item(m)),
+      v: m.discriminatedUnion('kind', [m.object({ kind: m.literal('a'), id: m.number() })]),
+    }) as ZodType;
+    const value = {
+      loose: { id: 1, rogueLoose: 1 },
+      byId: { x: { id: 1, rogueRecord: 1 } },
+      v: { kind: 'a', id: 1, rogueUnion: 1 },
+    };
+    expect(collectUndeclaredPaths(schema, value)).toEqual([
+      'loose.rogueLoose',
+      'byId.x.rogueRecord',
+      'v.rogueUnion',
+    ]);
+  });
+});
+
+describe.each([
+  { name: 'zod 3', z: z3 },
+  { name: 'zod 4', z: z4 },
+])('recursive z.lazy schemas ($name)', ({ z }) => {
+  const zz = z as any;
+  const makeTree = (): ZodType => {
+    const node: any = zz.object({
+      name: zz.string(),
+      children: zz.array(zz.lazy(() => node)),
+    });
+    return node as ZodType;
+  };
+
+  it('walks every level of a recursive tree', () => {
+    const tree = {
+      name: 'root',
+      children: [{ name: 'a', children: [{ name: 'b', children: [], rogue: 1 }] }],
+    };
+    expect(collectUndeclaredPaths(makeTree(), tree)).toEqual(['children[0].children[0].rogue']);
+  });
+
+  it('terminates on a circular value', () => {
+    const cyc: Record<string, unknown> = { name: 'loop', children: [] };
+    (cyc['children'] as unknown[]).push(cyc);
+    cyc['rogue'] = 1;
+    // The recursive lazy is entered once more through children[0]; the
+    // second re-entry with the same value is the cycle and stops.
+    expect(collectUndeclaredPaths(makeTree(), cyc)).toEqual(['children[0].rogue', 'rogue']);
+  });
+
+  it('terminates on a lazy that resolves to itself', () => {
+    const self: any = zz.lazy(() => self);
+    expect(collectUndeclaredPaths(self as ZodType, { a: 1 })).toEqual([]);
+  });
+});
+
+describe.each(dialects)('opaque schemas ($name)', ({ z }) => {
+  it('keeps nested opaque nodes silent (tuples are never introspected)', () => {
+    const schema = z.object({ pair: z.tuple([z.object({ id: z.number() })]) }) as ZodType;
+    expect(collectUndeclaredPaths(schema, { pair: [{ id: 1, rogue: 1 }] })).toEqual([]);
+  });
+
+  it('signals a root that cannot be introspected instead of returning []', () => {
+    const tuple = z.tuple([z.string()]) as ZodType;
+    expect(() => collectUndeclaredPaths(tuple, ['x'])).toThrow(UnsupportedSchemaError);
+    const transformed = z.object({ id: z.number() }).transform((o: unknown) => o) as ZodType;
+    expect(() => collectUndeclaredPaths(transformed, { id: 1, rogue: 1 })).toThrow(
+      UnsupportedSchemaError,
+    );
+  });
+
+  it('signals a root with no zod internals at all', () => {
+    const notZod = { safeParse: () => ({ success: true, data: 1 }) } as unknown as ZodType;
+    expect(() => collectUndeclaredPaths(notZod, {})).toThrow(UnsupportedSchemaError);
+    expect(() => collectUndeclaredPaths(notZod, {})).toThrow(/no zod internals/);
+  });
+
+  it('assertWriterExact signals the same error when enabled, and stays a no-op when disabled', () => {
+    const tuple = z.tuple([z.string()]) as ZodType;
+    expect(() => assertWriterExact(tuple, ['x'], 'ctx')).toThrow(UnsupportedSchemaError);
+    expect(() => assertWriterExact(tuple, ['x'], 'ctx', false)).not.toThrow();
+  });
+
+  it('does not signal a primitive root', () => {
+    expect(collectUndeclaredPaths(z.string() as ZodType, 'x')).toEqual([]);
+  });
+});
+
+describe.each(dialects)('path rendering ($name)', ({ z }) => {
+  it('quotes ambiguous keys with the shared formatter', () => {
+    const schema = z.object({ ok: z.string() }) as ZodType;
+    expect(collectUndeclaredPaths(schema, { ok: 'x', 'a.b': 1, '': 2, '*': 3 })).toEqual([
+      '["a.b"]',
+      '[""]',
+      '["*"]',
+    ]);
   });
 });

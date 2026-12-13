@@ -57,7 +57,8 @@ npm install @pasblin/versioned-json
 npm install @pasblin/versioned-json zod
 ```
 
-Requires Node.js 22 or later.
+Requires Node.js 22 or later (CI runs Node 22, 24 and 26 on Linux, and Node 24
+on Windows and macOS). The Zod adapter supports `zod` `^3.20.0 || ^4.0.0`.
 
 ## Quick start
 
@@ -350,6 +351,20 @@ payload at a boundary). The Quick start and recipe examples in this README
 use strict objects for brevity; on real long-lived documents, prefer loose
 ones.
 
+### Zod versions, issue codes and paths
+
+`zodAdapter` accepts any schema with a zod-shaped `safeParse` — zod 3 (plain
+`zod` import, `^3.20.0`), `zod/v4` from zod 3.25, zod 4 and `zod/mini` — and
+infers the **output** type, so `.default()` and `.transform()` give
+`result.data` the parsed shape on every major.
+
+Each zod issue becomes one `ValidationIssue` with code `ZOD_<zod code>`.
+Only the `ZOD_` prefix is stable: the suffix is zod's own code and differs
+per major (zod 3 `ZOD_invalid_literal`, `ZOD_invalid_enum_value`,
+`ZOD_invalid_string`; zod 4 `ZOD_invalid_value`, `ZOD_invalid_format`).
+Branch on the prefix, or pin the suffixes of the major you use. Issue paths
+use the library's notation (`items[0].name`, `["a.b"]` for ambiguous keys).
+
 ## Writer exactness: tolerant reader, exact writer
 
 Loose schemas fix the READ side: unknown keys survive because they may belong
@@ -383,9 +398,20 @@ Semantics worth knowing:
   carrier schema; arrays recurse per element with indexed paths;
   discriminated unions match the variant by tag and recurse inside it (an
   unmatched tag stays silent — validation owns that failure).
-- Keys under `z.unknown()`/`z.any()`/`z.record(...)` produce no findings,
-  and `undefined`-valued keys are skipped — the guard judges the file that
-  will exist, not the in-memory object.
+- Keys under `z.unknown()`/`z.any()` produce no findings. A `z.record(...)`
+  declares every key, but its **values** are walked, so undeclared keys
+  inside record values are reported (`byId.b.extra`). `undefined`-valued
+  keys are skipped — the guard judges the file that will exist, not the
+  in-memory object.
+- The walker sees through zod 3 `.refine()`/`.superRefine()`/`.brand()`,
+  `z.lazy` (recursive schemas and circular values terminate), zod 4
+  `nonoptional`/`prefault`, nested discriminated unions, and `zod/mini`
+  schemas.
+- Nested tuples, intersections, plain (non-discriminated) unions,
+  `.transform()`/`.pipe()` and zod 3 `.preprocess()` stay opaque (no
+  findings), because their output shape is not known. A **root** schema
+  that cannot be introspected at all throws `UnsupportedSchemaError`
+  (`assertWriterExact` only when enabled) instead of silently passing.
 - The walker only ever answers "any undeclared keys?", never "is it valid?"
   — zero overlap with `process()`.
 
@@ -789,15 +815,19 @@ The `<input>` positional is a file path, or `-` to read JSON from stdin.
 
 ## TypeScript and module formats
 
-The package ships both ESM and CJS builds with `.d.ts` declarations:
+The package ships both ESM and CJS builds, each with its own declarations
+(`.d.ts` for `import`, `.d.cts` for `require`), so TypeScript resolves types
+correctly under `moduleResolution: node16`/`nodenext` in both CommonJS and ESM
+projects:
 
 ```ts
 import { createRegistry } from '@pasblin/versioned-json'; // ESM
 const { createRegistry } = require('@pasblin/versioned-json'); // CJS
 ```
 
-`zod` is declared as an **optional** peer dependency: only install it if you
-import from `@pasblin/versioned-json/zod`.
+`zod` is declared as an **optional** peer dependency (`^3.20.0 || ^4.0.0`):
+only install it if you import from `@pasblin/versioned-json/zod`. On zod 3 the
+plain `zod` import is supported, and so is `zod/v4` from zod 3.25.
 
 ## Development
 
@@ -821,17 +851,18 @@ npm run format
 
 ### Scripts
 
-| Script                    | Description                                                    |
-| ------------------------- | -------------------------------------------------------------- |
-| `build`                   | Build ESM + CJS + d.ts with [`tsup`](https://tsup.egoist.dev/) |
-| `dev`                     | Build in watch mode                                            |
-| `test`                    | Run tests once with [Vitest](https://vitest.dev/)              |
-| `test:watch`              | Tests in watch mode                                            |
-| `test:coverage`           | Tests with coverage                                            |
-| `typecheck`               | Type-check without emitting                                    |
-| `lint` / `lint:fix`       | ESLint                                                         |
-| `format` / `format:check` | Prettier                                                       |
-| `changeset`               | Create a changeset for the next release                        |
+| Script                    | Description                                                                                                                             |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `build`                   | Build ESM + CJS + d.ts with [`tsup`](https://tsup.egoist.dev/)                                                                          |
+| `dev`                     | Build in watch mode                                                                                                                     |
+| `test`                    | Run tests once with [Vitest](https://vitest.dev/)                                                                                       |
+| `test:watch`              | Tests in watch mode                                                                                                                     |
+| `test:coverage`           | Tests with coverage                                                                                                                     |
+| `typecheck`               | Type-check without emitting                                                                                                             |
+| `lint` / `lint:fix`       | ESLint                                                                                                                                  |
+| `format` / `format:check` | Prettier                                                                                                                                |
+| `smoke`                   | After `build`: pack the tarball and check it in scratch consumers (ESM/CJS, `node16`/`nodenext` types, zod 3 inference, the CLI binary) |
+| `changeset`               | Create a changeset for the next release                                                                                                 |
 
 ### Releasing
 
