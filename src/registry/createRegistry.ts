@@ -7,22 +7,45 @@
  * the configuration surface at module load, not at runtime when a document
  * arrives.
  *
- * Pipeline of {@link Registry.process | process(input)}:
+ * Pipeline of {@link Registry.process | process(input)}. Every walk runs on
+ * unvalidated data as soon as that data exists, every hook fires when its
+ * event happens (not conditionally on final success), and warnings are
+ * returned in the order they were produced; once produced they are part of
+ * every later outcome, ok or not.
  *
  * 1. Detect the version via `resolveVersion(input)` if provided, else read
- *    the configured `versionField` from `input`. Fall back to `assumeVersion`
- *    when nothing matches.
- * 2. Gate the detected version against `minSupportedVersion` and `latest`.
- * 3. (optional) Validate the input against its source schema (`strictSource`).
- * 4. Walk the source schema's deprecations on the source document so that
- *    deprecated fields are reported even if a later migration removes or
- *    renames them. Skipped when source equals latest to avoid duplicates.
- *    The optional `onDeprecation` hook fires once per warning produced here.
- * 5. Run the migrator from the detected version up to `latest`.
- * 6. Validate the migrated document against the latest schema. The optional
- *    `onMigration` hook fires once per applied step, in pipeline order.
- * 7. Collect deprecation warnings on the validated latest document, firing
- *    `onDeprecation` once per warning.
+ *    the own `versionField` property of `input`. Fall back to `assumeVersion`
+ *    when nothing matches. Gate it against `minSupportedVersion` and `latest`.
+ * 2. Walk the source schema's deprecations on the RAW input (warnings stamped
+ *    `stage: 'source'`; `onDeprecation` fires per warning). Validator
+ *    defaults and transforms never create or hide warnings, and a field a
+ *    validator strips is still reported. When source equals latest this is
+ *    the only deprecation walk.
+ * 3. (`strictSource`, default) Validate the input against its source schema
+ *    (warnings and errors stamped `stage: 'source'`); on failure return its
+ *    errors.
+ * 4. Run the migrator from the detected version up to `latest`. Its input is
+ *    the validated data when `strictSource` is on, the raw input otherwise.
+ * 5. `onMigration` fires once per applied step, right after the chain
+ *    completes (even if the checks below then fail); never when no step ran
+ *    or when the chain throws.
+ * 6. (only when at least one step ran) Output version check: the output's
+ *    version, read like the input's (without the `assumeVersion` fallback),
+ *    must equal `latest`; otherwise one `MIGRATION_OUTPUT_INVALID` error
+ *    (`meta: { expected, actual }`) is returned and nothing below runs.
+ * 7. (only when at least one step ran) Walk the latest schema's deprecations
+ *    on the RAW migrated output (`stage: 'migrated'`), skipping concrete
+ *    paths already reported in step 2; `onDeprecation` fires per warning.
+ * 8. Validate the latest document against the latest schema. Skipped when
+ *    source equals latest and step 3 ran: its result is reused, so the
+ *    validator runs once. Stage is `migrated` when a step ran, else `source`.
+ * 9. On a latest-validation failure with `strictSource: false` after at least
+ *    one step, the raw input is validated against its source schema: if that
+ *    fails its errors are returned alone (stage `source`), otherwise
+ *    `MIGRATION_OUTPUT_INVALID` plus the migrated-stage errors.
+ *
+ * Warning order of a migrated ok run: source deprecations, source validator
+ * warnings, latest deprecations, latest validator warnings.
  *
  * Every recoverable failure is surfaced as a {@link ValidationIssue} on the
  * returned {@link ProcessResult}, whatever the input (bigint or circular
@@ -36,9 +59,13 @@
 
 import {
   ErrorCode,
+  FutureVersionError,
   InvalidRegistryError,
   MigrationFailedError,
   MigrationGapError,
+  MissingVersionError,
+  UnknownVersionError,
+  UnsupportedLegacyVersionError,
   ValidationFailedError,
 } from '../core/errors.js';
 import { isPlainObject } from '../core/guards.js';
@@ -183,20 +210,28 @@ export interface RegistryConfig<V extends Version, TLatest> {
 
   /**
    * When `true` (default), the input is validated against its source schema
-   * *before* migrating. When `false`, only the final document (post-migration)
-   * is validated against the latest schema. The strict mode catches malformed
-   * legacy documents earlier.
+   * *before* migrating, and the migrations receive the validated data. When
+   * `false`, the migrations receive the raw input and only the final document
+   * (post-migration) is validated against the latest schema. The strict mode
+   * catches malformed legacy documents earlier.
+   *
+   * With `false`, a latest-validation failure after a migration may be the
+   * input's fault, not the migration's: the registry then validates the raw
+   * input against its source schema and, if that fails, reports those errors
+   * alone (stage `source`) instead of `MIGRATION_OUTPUT_INVALID`.
    */
   readonly strictSource?: boolean;
 
   /**
    * Observability hook. Invoked once per migration step actually applied,
-   * in pipeline order, *after* the migrator finishes successfully.
+   * in pipeline order, as soon as the migrator finishes successfully, that
+   * is *before* the output version check and the latest validation: it fires
+   * even when one of those then fails.
    *
    * Use it to wire migration traces into your logger, metrics, or telemetry
    * pipeline. The hook is non-blocking and its return value is ignored;
    * it is *not* called when no migration is applied (source already at
-   * `latest`) or when migration fails.
+   * `latest`) or when a migration throws.
    *
    * The hook should not throw. Thrown errors propagate and abort
    * `process(...)` — wrap with try/catch in user code if needed.
@@ -204,9 +239,12 @@ export interface RegistryConfig<V extends Version, TLatest> {
   readonly onMigration?: (step: AppliedMigration) => void;
 
   /**
-   * Observability hook. Invoked once per deprecation warning emitted,
-   * including warnings produced by the source-schema walk and the
-   * latest-schema walk.
+   * Observability hook. Invoked exactly once per deprecation warning returned
+   * in `result.warnings`, at the moment it is produced: the source-schema
+   * walk (stage `source`, over the raw input) fires before source validation,
+   * the latest-schema walk (stage `migrated`, over the raw migrated output;
+   * skipping paths the source walk reported) after the migration chain.
+   * Warnings are reported even when the run later fails.
    *
    * Use it to surface deprecations in real time (e.g. send to Sentry,
    * write a structured log line) without iterating `result.warnings`
@@ -235,12 +273,19 @@ export interface Registry<V extends Version, TLatest> {
    * failures, migration failures) — they are surfaced as errors on the
    * result.
    */
-  readonly process: (input: unknown) => ProcessResult<TLatest>;
+  readonly process: (input: unknown) => ProcessResult<TLatest, V>;
 
   /**
    * Convenience variant of {@link Registry.process | process} that throws
-   * {@link ValidationFailedError} when the result is not `ok`. Use only when
-   * a throwing API fits the call site better than a `Result` API.
+   * when the result is not `ok`. Use only when a throwing API fits the call
+   * site better than a `Result` API.
+   *
+   * The error is always an `instanceof` {@link ValidationFailedError}
+   * carrying `errors`, `warnings` and `meta` of the failed result, with a
+   * message naming the first issue's code and message. For version-detection
+   * failures it is the matching subclass: {@link MissingVersionError},
+   * {@link UnknownVersionError}, {@link FutureVersionError} or
+   * {@link UnsupportedLegacyVersionError}.
    */
   readonly processOrThrow: (input: unknown) => TLatest;
 }
@@ -254,6 +299,13 @@ const issue = (
   meta === undefined
     ? { severity, code, message, path: '' }
     : { severity, code, message, path: '', meta };
+
+/**
+ * Reads an own property of `object`. An inherited one (prototype pollution,
+ * class instances) is not something the document declared.
+ */
+const readOwn = (object: Record<string, unknown>, key: string): unknown =>
+  Object.prototype.hasOwnProperty.call(object, key) ? object[key] : undefined;
 
 /** A detected version inside a message: `String()`, length-capped. */
 const describeVersion = (version: Version): string => truncate(String(version));
@@ -269,11 +321,11 @@ const withStage = (
  *
  * @internal
  */
-export const failure = (
+export const failure = <V extends Version>(
   errors: readonly ValidationIssue[],
   warnings: readonly ValidationIssue[],
-  meta: ProcessErr['meta'],
-): ProcessErr => ({ ok: false, errors, warnings, meta });
+  meta: ProcessErr<V>['meta'],
+): ProcessErr<V> => ({ ok: false, errors, warnings, meta });
 
 const sortVersions = <V extends Version>(
   versions: readonly V[],
@@ -517,9 +569,7 @@ export const detectVersion = <V extends Version, TLatest>(
   }
   // Own properties only: an inherited `version` (prototype pollution, class
   // instances) is not a version declared by the document.
-  const raw = Object.prototype.hasOwnProperty.call(input, versionField)
-    ? input[versionField]
-    : undefined;
+  const raw = readOwn(input, versionField);
   if (raw === undefined) {
     if (assumeVersion !== undefined) {
       return { ok: true, version: assumeVersion };
@@ -627,27 +677,53 @@ const validateWith = <T>(validator: ValidatorAdapter<T>, input: unknown): Valida
 };
 
 /**
- * Collects the deprecation warnings of `deprecated` on `doc`, appends them to
- * `warnings` and fires `onDeprecation` once per warning.
+ * Walks `deprecated` over `doc` (raw, unvalidated data), stamps every warning
+ * with `stage`, appends them to `warnings` and fires `onDeprecation` once per
+ * warning. Concrete paths in `skip` are not reported again. Returns the
+ * concrete paths reported by this walk.
  */
 const reportDeprecations = (
   doc: unknown,
   deprecated: Schema<Version, unknown>['deprecated'],
+  stage: ValidationStage,
   warnings: ValidationIssue[],
   onDeprecation: ((issue: ValidationIssue) => void) | undefined,
-): void => {
-  const found = collectDeprecationWarnings(doc, deprecated);
+  skip?: ReadonlySet<string>,
+): ReadonlySet<string> => {
+  const reported = new Set<string>();
+  if (deprecated.length === 0) return reported;
+  const found = withStage(collectDeprecationWarnings(doc, deprecated), stage).filter(
+    (w) => skip?.has(w.path) !== true,
+  );
   appendAll(warnings, found);
-  if (onDeprecation !== undefined) {
-    for (const w of found) {
-      onDeprecation(w);
-    }
+  for (const w of found) {
+    reported.add(w.path);
+    onDeprecation?.(w);
   }
+  return reported;
+};
+
+/**
+ * Reads the version a migration chain left on its output, with the same
+ * detection as for the input (`resolveVersion` if configured, else the own
+ * `versionField` property) but without the `assumeVersion` fallback.
+ */
+const readOutputVersion = <V extends Version, TLatest>(
+  plan: RegistryPlan<V, TLatest>,
+  output: unknown,
+): unknown => {
+  if (plan.resolveVersion !== undefined) return plan.resolveVersion(output);
+  if (!isPlainObject(output)) return undefined;
+  return readOwn(output, plan.versionField);
 };
 
 /**
  * Runs the document pipeline (see the module docs) for an input whose
  * version was already detected and gated.
+ *
+ * Every walk runs on unvalidated data as soon as that data exists, every hook
+ * fires when its event happens, and warnings are returned in the order they
+ * were produced (once produced, they are part of every later outcome).
  *
  * @internal
  */
@@ -655,10 +731,9 @@ export const runPipeline = <V extends Version, TLatest>(
   plan: RegistryPlan<V, TLatest>,
   input: unknown,
   detectedVersion: V,
-): ProcessResult<TLatest> => {
+): ProcessResult<TLatest, V> => {
   const { comparator, latestVersion, latestSchema } = plan;
   const warnings: ValidationIssue[] = [];
-  let currentDoc: unknown = input;
 
   // gateVersion() already ensured detectedVersion is registered.
   const sourceSchema = invariant(
@@ -667,6 +742,19 @@ export const runPipeline = <V extends Version, TLatest>(
   );
   const isSourceLatest = comparator.compare(detectedVersion, latestVersion) === 0;
 
+  // 2. Source deprecations, on the RAW input: validator defaults and
+  // transforms never create or hide warnings, and a field a validator strips
+  // is still reported. Runs even when source === latest (the only walk then).
+  const sourceReported = reportDeprecations(
+    input,
+    sourceSchema.deprecated,
+    'source',
+    warnings,
+    plan.onDeprecation,
+  );
+
+  // 3. Strict source validation.
+  let currentDoc: unknown = input;
   let sourceResult: ValidationResult<unknown> | undefined;
   if (plan.strictSource) {
     sourceResult = validateWith(sourceSchema.validator, input);
@@ -680,15 +768,7 @@ export const runPipeline = <V extends Version, TLatest>(
     currentDoc = sourceResult.data;
   }
 
-  // Walk source-version deprecations on the source document so that fields
-  // declared deprecated in the source schema produce a warning even when the
-  // forward migration removes or renames them before they reach the latest
-  // shape. Skipped when source === latest because the post-migration walk
-  // below covers that case (and avoids emitting duplicate warnings).
-  if (!isSourceLatest && sourceSchema.deprecated.length > 0) {
-    reportDeprecations(currentDoc, sourceSchema.deprecated, warnings, plan.onDeprecation);
-  }
-
+  // 4. Migration chain (input: validated data when strict, raw otherwise).
   let migrated;
   try {
     migrated = plan.migrator.migrate(currentDoc, detectedVersion, latestVersion);
@@ -715,17 +795,67 @@ export const runPipeline = <V extends Version, TLatest>(
     throw e;
   }
 
-  // When at least one migration ran, the document being validated is the
-  // chain's output, not the caller's input: a failure there means a
-  // migration under-delivered, and the issues are staged accordingly.
-  const latestStage: ValidationStage = migrated.applied.length > 0 ? 'migrated' : 'source';
+  const ranMigrations = migrated.applied.length > 0;
+  const failureMeta = {
+    detectedVersion,
+    targetVersion: latestVersion,
+    appliedMigrations: migrated.applied,
+  };
 
-  // When source === latest and the source was already validated, that result
-  // *is* the latest validation: running the validator again would validate
-  // its own output (breaking non-idempotent validators such as zod
-  // `.transform()`) and report its warnings twice. The source and latest
-  // schemas are the same object here (buildPlan checks `latest` against the
-  // registered schema), so the result type is TLatest.
+  // 5. onMigration, once per applied step, as soon as the chain completed:
+  // even if the output check or the latest validation then fails.
+  if (plan.onMigration !== undefined) {
+    for (const step of migrated.applied) {
+      plan.onMigration(step);
+    }
+  }
+
+  if (ranMigrations) {
+    // 6. Output version check: the chain must leave the latest version on
+    // its output.
+    const actual = readOutputVersion(plan, migrated.data);
+    if (!comparator.isVersion(actual) || comparator.compare(actual, latestVersion) !== 0) {
+      const expected = renderValue(latestVersion);
+      const declared =
+        actual === undefined ? 'declares no version' : `declares version ${renderValue(actual)}`;
+      return failure(
+        [
+          {
+            severity: 'error',
+            code: ErrorCode.MigrationOutputInvalid,
+            message: `Migrated output ${declared}; expected latest version ${expected}. The migration chain must set the version.`,
+            path: '',
+            stage: 'migrated',
+            meta: {
+              expected: latestVersion,
+              actual: actual === undefined ? null : toJsonSafe(actual),
+            },
+          },
+        ],
+        warnings,
+        failureMeta,
+      );
+    }
+
+    // 7. Latest deprecations, on the RAW migrated output, skipping concrete
+    // paths the source walk already reported.
+    reportDeprecations(
+      migrated.data,
+      latestSchema.deprecated,
+      'migrated',
+      warnings,
+      plan.onDeprecation,
+      sourceReported,
+    );
+  }
+
+  // 8. Latest validation. When source === latest and the source was already
+  // validated, that result *is* the latest validation: running the validator
+  // again would validate its own output (breaking non-idempotent validators
+  // such as zod `.transform()`) and report its warnings twice. The source and
+  // latest schemas are the same object here (buildPlan checks `latest`
+  // against the registered schema), so the result type is TLatest.
+  const latestStage: ValidationStage = ranMigrations ? 'migrated' : 'source';
   const reuseSourceResult = isSourceLatest && sourceResult !== undefined;
   const latestResult = reuseSourceResult
     ? (sourceResult as ValidationResult<TLatest>)
@@ -733,56 +863,82 @@ export const runPipeline = <V extends Version, TLatest>(
   if (!reuseSourceResult) {
     appendAll(warnings, withStage(latestResult.warnings, latestStage));
   }
+
   if (!latestResult.ok) {
-    const staged = withStage(latestResult.errors, latestStage);
-    const errors =
-      latestStage === 'migrated'
-        ? [
-            {
-              severity: 'error' as const,
-              code: ErrorCode.MigrationOutputInvalid,
-              message:
-                `Migrated output (${String(detectedVersion)} → ${String(latestVersion)}) ` +
-                'failed validation against the latest schema; the migration chain must ' +
-                'normalize the reported fields — fix the migration, not the input document.',
-              path: '',
-              stage: 'migrated' as const,
-              meta: Object.freeze({
-                detectedVersion,
-                targetVersion: latestVersion,
-                appliedMigrations: migrated.applied,
-              }),
-            },
-            ...staged,
-          ]
-        : staged;
-    return failure(errors, warnings, {
-      detectedVersion,
-      targetVersion: latestVersion,
-      appliedMigrations: migrated.applied,
-    });
-  }
-
-  // Migration succeeded and the latest document is structurally valid.
-  // Notify observers, in pipeline order, before reporting deprecations.
-  if (plan.onMigration !== undefined) {
-    for (const step of migrated.applied) {
-      plan.onMigration(step);
+    // 9. Attribution. Without strictSource the chain ran on unvalidated
+    // input, so a latest failure may be the input's fault: if the raw input
+    // is itself invalid for its own schema, report that alone.
+    if (!plan.strictSource && ranMigrations) {
+      const rawSource = validateWith(sourceSchema.validator, input);
+      if (!rawSource.ok) {
+        appendAll(warnings, withStage(rawSource.warnings, 'source'));
+        return failure(withStage(rawSource.errors, 'source'), warnings, failureMeta);
+      }
     }
+    const staged = withStage(latestResult.errors, latestStage);
+    const errors = ranMigrations
+      ? [
+          {
+            severity: 'error' as const,
+            code: ErrorCode.MigrationOutputInvalid,
+            message:
+              `Migrated output (${String(detectedVersion)} → ${String(latestVersion)}) ` +
+              'failed validation against the latest schema; the migration chain must ' +
+              'normalize the reported fields — fix the migration, not the input document.',
+            path: '',
+            stage: 'migrated' as const,
+            meta: Object.freeze({ ...failureMeta }),
+          },
+          ...staged,
+        ]
+      : staged;
+    return failure(errors, warnings, failureMeta);
   }
-
-  reportDeprecations(latestResult.data, latestSchema.deprecated, warnings, plan.onDeprecation);
 
   return {
     ok: true,
     data: latestResult.data,
     warnings,
-    meta: {
-      detectedVersion,
-      targetVersion: latestVersion,
-      appliedMigrations: migrated.applied,
-    },
+    meta: failureMeta,
   };
+};
+
+/**
+ * Maps a failed result to the error `processOrThrow` throws: the specific
+ * subclass for a version-detection code, else a plain
+ * {@link ValidationFailedError}. Every one is an `instanceof
+ * ValidationFailedError` carrying `errors`, `warnings` and `meta`.
+ *
+ * @internal
+ */
+export const toThrowable = <V extends Version, TLatest>(
+  plan: RegistryPlan<V, TLatest>,
+  result: ProcessErr<V>,
+): ValidationFailedError => {
+  const options = { issues: result.errors, warnings: result.warnings, meta: result.meta };
+  const first = result.errors[0];
+  const detected = result.meta.detectedVersion;
+  switch (first?.code) {
+    case ErrorCode.MissingVersion:
+      return new MissingVersionError(plan.versionField, options);
+    case ErrorCode.UnknownVersion:
+      // Unsupported raw values carry no `detectedVersion`; surface the
+      // (JSON-safe) raw value instead.
+      return new UnknownVersionError(detected ?? (first.meta?.['rawValue'] as Version), options);
+    case ErrorCode.FutureVersion:
+      return new FutureVersionError(detected ?? plan.latestVersion, plan.latestVersion, options);
+    case ErrorCode.UnsupportedLegacyVersion:
+      return new UnsupportedLegacyVersionError(
+        detected ?? plan.minSupportedVersion,
+        plan.minSupportedVersion,
+        options,
+      );
+    default:
+      return new ValidationFailedError(result.errors, {
+        warnings: result.warnings,
+        meta: result.meta,
+      });
+  }
 };
 
 /**
@@ -804,7 +960,7 @@ export const createRegistry = <V extends Version, TLatest>(
 ): Registry<V, TLatest> => {
   const plan = buildPlan(config);
 
-  const process = (input: unknown): ProcessResult<TLatest> => {
+  const process = (input: unknown): ProcessResult<TLatest, V> => {
     const detection = detectVersion(plan, input);
     if (!detection.ok) {
       return failure([detection.issue], [], {});
@@ -822,7 +978,7 @@ export const createRegistry = <V extends Version, TLatest>(
   const processOrThrow = (input: unknown): TLatest => {
     const result = process(input);
     if (result.ok) return result.data;
-    throw new ValidationFailedError(result.errors);
+    throw toThrowable(plan, result);
   };
 
   return Object.freeze({

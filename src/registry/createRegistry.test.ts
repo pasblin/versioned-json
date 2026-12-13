@@ -565,7 +565,20 @@ describe('createRegistry – resolveVersion', () => {
   it('uses the resolver result and ignores versionField', () => {
     const registry = createRegistry({
       schemas: [schemaV1, schemaV2, schemaV3],
-      migrations: [m1to2, m2to3],
+      // The output version check reads the version with the same resolver,
+      // so each step must stamp it where the resolver looks.
+      migrations: [
+        defineMigration({
+          from: 1,
+          to: 2,
+          up: (d: DocV1) => ({ ...m1to2.up(d), meta: { v: 2 } }),
+        }),
+        defineMigration({
+          from: 2,
+          to: 3,
+          up: (d: DocV2) => ({ ...m2to3.up(d), meta: { v: 3 } }),
+        }),
+      ],
       latest: schemaV3,
       versionField: 'ignored', // intentionally wrong, must be ignored
       resolveVersion: (input) => {
@@ -810,7 +823,7 @@ describe('createRegistry – validation stage discrimination', () => {
     expect(result.errors[0]?.stage).toBe('source');
   });
 
-  it('leaves non-validation issues (version detection, deprecations) unstaged', () => {
+  it('leaves version-detection issues unstaged and stamps deprecation warnings with their stage', () => {
     const missingVersion = buildRegistry().process({ title: 'no version field' });
     expect(missingVersion.ok).toBe(false);
     if (missingVersion.ok) return;
@@ -822,7 +835,9 @@ describe('createRegistry – validation stage discrimination', () => {
     if (!deprecated.ok) return;
     const deprecationWarning = deprecated.warnings.find((w) => w.code === 'DEPRECATED_FIELD');
     expect(deprecationWarning).toBeDefined();
-    expect(deprecationWarning?.stage).toBeUndefined();
+    // Only the latest schema declares `title` deprecated: its walk is the
+    // migrated one.
+    expect(deprecationWarning?.stage).toBe('migrated');
   });
 
   it('tags validator warnings with the stage that produced them', () => {

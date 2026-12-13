@@ -13,6 +13,7 @@
  */
 
 import type { Version } from '../core/types.js';
+import type { Schema } from '../schema/schema.js';
 
 /**
  * Pure mapping between two contiguous document versions.
@@ -70,39 +71,67 @@ export interface MigrationInput<VFrom extends Version, VTo extends Version, TFro
 }
 
 /**
+ * Schema-based input to {@link defineMigration}: the endpoints are the
+ * schemas themselves, so the document types of `up` and `down` are inferred
+ * from them instead of being annotated by hand.
+ *
+ * @public
+ */
+export interface SchemaMigrationInput<VFrom extends Version, VTo extends Version, TFrom, TTo> {
+  readonly from: Schema<VFrom, TFrom>;
+  readonly to: Schema<VTo, TTo>;
+  /** Receives the validated `from` document; must return the `to` shape. */
+  readonly up: (doc: TFrom) => NoInfer<TTo>;
+  readonly down?: (doc: NoInfer<TTo>) => NoInfer<TFrom>;
+}
+
+/**
  * Builds a frozen {@link Migration}.
  *
  * Using this helper instead of an object literal ensures the migration is
  * immutable and gets a stable identity at module load time, so the registry
  * can cache derived data keyed by reference.
  *
+ * Two equivalent forms:
+ *
+ * - Pass the schemas as endpoints (`from: schemaV1, to: schemaV2`): the
+ *   `up`/`down` parameter and return types are inferred from them, and the
+ *   migration's `from`/`to` are the schemas' versions.
+ * - Pass the versions (`from: 3, to: 4`) and annotate `up` yourself.
+ *
  * @example
  * ```ts
+ * const m1to2 = defineMigration({
+ *   from: schemaV1,
+ *   to: schemaV2,
+ *   // `doc` is the validated V1 shape; the result must be the V2 shape.
+ *   up: (doc) => ({ ...doc, version: 2 as const, tags: [] }),
+ * });
+ *
  * const m3to4 = defineMigration({
  *   from: 3,
  *   to: 4,
- *   up: (doc) => ({ ...doc, tags: doc.tags ?? [] }),
+ *   up: (doc: DocV3): DocV4 => ({ ...doc, version: 4, tags: doc.tags ?? [] }),
  * });
  * ```
  *
  * @public
  */
-export const defineMigration = <VFrom extends Version, VTo extends Version, TFrom, TTo>(
+export function defineMigration<VFrom extends Version, VTo extends Version, TFrom, TTo>(
+  input: SchemaMigrationInput<VFrom, VTo, TFrom, TTo>,
+): Migration<VFrom, VTo, TFrom, TTo>;
+export function defineMigration<VFrom extends Version, VTo extends Version, TFrom, TTo>(
   input: MigrationInput<VFrom, VTo, TFrom, TTo>,
-): Migration<VFrom, VTo, TFrom, TTo> => {
+): Migration<VFrom, VTo, TFrom, TTo>;
+export function defineMigration<VFrom extends Version, VTo extends Version, TFrom, TTo>(
+  input: SchemaMigrationInput<VFrom, VTo, TFrom, TTo> | MigrationInput<VFrom, VTo, TFrom, TTo>,
+): Migration<VFrom, VTo, TFrom, TTo> {
+  const from = typeof input.from === 'object' ? input.from.version : input.from;
+  const to = typeof input.to === 'object' ? input.to.version : input.to;
   // Preserve `down` only when actually provided so that
   // exactOptionalPropertyTypes is respected.
   if (input.down === undefined) {
-    return Object.freeze({
-      from: input.from,
-      to: input.to,
-      up: input.up,
-    });
+    return Object.freeze({ from, to, up: input.up });
   }
-  return Object.freeze({
-    from: input.from,
-    to: input.to,
-    up: input.up,
-    down: input.down,
-  });
-};
+  return Object.freeze({ from, to, up: input.up, down: input.down });
+}

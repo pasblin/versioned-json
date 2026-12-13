@@ -13,7 +13,7 @@
  * @packageDocumentation
  */
 
-import type { ValidationIssue, Version } from './types.js';
+import type { ProcessMeta, ValidationIssue, Version } from './types.js';
 
 /**
  * Stable, machine-readable identifiers for each error class.
@@ -62,108 +62,6 @@ export class VersionedJsonError extends Error {
     // Restore the prototype chain for environments that down-compile classes
     // (Vitest with v8 coverage, older bundlers, etc.).
     Object.setPrototypeOf(this, new.target.prototype);
-  }
-}
-
-/**
- * Raised when the input document does not carry the configured version field
- * and no `assumeVersion` fallback was provided.
- *
- * @public
- */
-export class MissingVersionError extends VersionedJsonError {
-  public readonly versionField: string;
-
-  public constructor(versionField: string, options?: { cause?: unknown }) {
-    super(
-      ErrorCode.MissingVersion,
-      `Document does not contain the required version field "${versionField}".`,
-      options,
-    );
-    this.name = 'MissingVersionError';
-    this.versionField = versionField;
-  }
-}
-
-/**
- * Raised when the document declares a version that is not registered in the
- * registry at all (e.g. a value that has never existed).
- *
- * Distinct from {@link UnsupportedLegacyVersionError} (intentional retirement)
- * and {@link FutureVersionError} (newer than `latest`).
- *
- * @public
- */
-export class UnknownVersionError extends VersionedJsonError {
-  public readonly detectedVersion: Version;
-
-  public constructor(detectedVersion: Version, options?: { cause?: unknown }) {
-    super(
-      ErrorCode.UnknownVersion,
-      `Detected version ${String(detectedVersion)} is not registered.`,
-      options,
-    );
-    this.name = 'UnknownVersionError';
-    this.detectedVersion = detectedVersion;
-  }
-}
-
-/**
- * Raised when the detected version is newer than {@link Registry.latest}.
- *
- * Typically means the producing application is ahead of the consuming one and
- * the consumer must be upgraded.
- *
- * @public
- */
-export class FutureVersionError extends VersionedJsonError {
-  public readonly detectedVersion: Version;
-  public readonly latestVersion: Version;
-
-  public constructor(
-    detectedVersion: Version,
-    latestVersion: Version,
-    options?: { cause?: unknown },
-  ) {
-    super(
-      ErrorCode.FutureVersion,
-      `Detected version ${String(detectedVersion)} is newer than the latest supported ` +
-        `version ${String(latestVersion)}.`,
-      options,
-    );
-    this.name = 'FutureVersionError';
-    this.detectedVersion = detectedVersion;
-    this.latestVersion = latestVersion;
-  }
-}
-
-/**
- * Raised when the detected version was intentionally retired via
- * {@link RegistryConfig.minSupportedVersion}.
- *
- * Distinct from {@link UnknownVersionError}: the version *existed*, but the
- * registry no longer ships migrations for it.
- *
- * @public
- */
-export class UnsupportedLegacyVersionError extends VersionedJsonError {
-  public readonly detectedVersion: Version;
-  public readonly minSupportedVersion: Version;
-
-  public constructor(
-    detectedVersion: Version,
-    minSupportedVersion: Version,
-    options?: { cause?: unknown },
-  ) {
-    super(
-      ErrorCode.UnsupportedLegacyVersion,
-      `Detected version ${String(detectedVersion)} has been retired; ` +
-        `minimum supported version is ${String(minSupportedVersion)}.`,
-      options,
-    );
-    this.name = 'UnsupportedLegacyVersionError';
-    this.detectedVersion = detectedVersion;
-    this.minSupportedVersion = minSupportedVersion;
   }
 }
 
@@ -222,7 +120,37 @@ export class MigrationFailedError extends VersionedJsonError {
 }
 
 /**
- * Raised by `processOrThrow`-style helpers when validation produces errors.
+ * Options of {@link ValidationFailedError}.
+ *
+ * @public
+ */
+export interface ValidationFailedOptions {
+  /** Underlying cause, if any. */
+  readonly cause?: unknown;
+  /** Warnings produced before the failure. Defaults to `[]`. */
+  readonly warnings?: readonly ValidationIssue[];
+  /** Run metadata of the failed run (may be partial). Defaults to `{}`. */
+  readonly meta?: Partial<ProcessMeta>;
+}
+
+/** Message for a failed run: the error count plus the first issue's code and text. */
+const describeIssues = (issues: readonly ValidationIssue[]): string => {
+  const base = `Validation produced ${String(issues.length)} error(s)`;
+  const first = issues[0];
+  return first === undefined ? `${base}.` : `${base}; first: [${first.code}] ${first.message}`;
+};
+
+/**
+ * Raised by {@link Registry.processOrThrow | processOrThrow} when the run is
+ * not `ok`.
+ *
+ * It carries everything a failed {@link ProcessResult} does: `errors` (also
+ * available as `issues`), `warnings` and `meta`. The message names the first
+ * issue's code and message. For version-detection failures `processOrThrow`
+ * throws a more specific subclass ({@link MissingVersionError},
+ * {@link UnknownVersionError}, {@link FutureVersionError},
+ * {@link UnsupportedLegacyVersionError}), so `catch (e) { if (e instanceof
+ * ValidationFailedError) ... }` keeps catching every failed run.
  *
  * The regular {@link Registry.process} flow returns errors as data on a
  * {@link ProcessResult}; this exception only exists for callers that prefer
@@ -231,16 +159,185 @@ export class MigrationFailedError extends VersionedJsonError {
  * @public
  */
 export class ValidationFailedError extends VersionedJsonError {
+  /** Blocking issues of the failed run. Same array as {@link ValidationFailedError.errors}. */
   public readonly issues: readonly ValidationIssue[];
+  /** Blocking issues of the failed run (mirrors `ProcessErr.errors`). */
+  public readonly errors: readonly ValidationIssue[];
+  /** Non-blocking issues produced before the failure. */
+  public readonly warnings: readonly ValidationIssue[];
+  /** Run metadata of the failed run; may be partial. */
+  public readonly meta: Partial<ProcessMeta>;
 
-  public constructor(issues: readonly ValidationIssue[], options?: { cause?: unknown }) {
+  /**
+   * @param issues  - Blocking issues.
+   * @param options - Cause, warnings and meta of the failed run.
+   * @param init    - Internal: lets the specific subclasses set their own
+   *   code and message.
+   */
+  public constructor(
+    issues: readonly ValidationIssue[],
+    options?: ValidationFailedOptions,
+    init?: { readonly code: ErrorCodeValue; readonly message: string },
+  ) {
     super(
-      ErrorCode.ValidationFailed,
-      `Validation produced ${String(issues.length)} error(s).`,
-      options,
+      init?.code ?? ErrorCode.ValidationFailed,
+      init?.message ?? describeIssues(issues),
+      options?.cause === undefined ? undefined : { cause: options.cause },
     );
     this.name = 'ValidationFailedError';
     this.issues = issues;
+    this.errors = issues;
+    this.warnings = options?.warnings ?? [];
+    this.meta = options?.meta ?? {};
+  }
+}
+
+/**
+ * Options of the version-detection errors ({@link MissingVersionError},
+ * {@link UnknownVersionError}, {@link FutureVersionError},
+ * {@link UnsupportedLegacyVersionError}).
+ *
+ * When `issues` is given (as `processOrThrow` does) the error carries them
+ * and its message names the first one; otherwise the error describes itself
+ * from its own arguments.
+ *
+ * @public
+ */
+export interface VersionErrorOptions extends ValidationFailedOptions {
+  /** Issues of the failed run this error stands for. */
+  readonly issues?: readonly ValidationIssue[];
+}
+
+const versionErrorParts = (
+  code: ErrorCodeValue,
+  ownMessage: string,
+  options: VersionErrorOptions | undefined,
+): [
+  readonly ValidationIssue[],
+  ValidationFailedOptions | undefined,
+  { code: ErrorCodeValue; message: string },
+] => {
+  const issues = options?.issues ?? [
+    { severity: 'error' as const, code, message: ownMessage, path: '' },
+  ];
+  return [
+    issues,
+    options,
+    { code, message: options?.issues === undefined ? ownMessage : describeIssues(issues) },
+  ];
+};
+
+/**
+ * Raised when the input document does not carry the configured version field
+ * and no `assumeVersion` fallback was provided.
+ *
+ * @public
+ */
+export class MissingVersionError extends ValidationFailedError {
+  public readonly versionField: string;
+
+  public constructor(versionField: string, options?: VersionErrorOptions) {
+    super(
+      ...versionErrorParts(
+        ErrorCode.MissingVersion,
+        `Document does not contain the required version field "${versionField}".`,
+        options,
+      ),
+    );
+    this.name = 'MissingVersionError';
+    this.versionField = versionField;
+  }
+}
+
+/**
+ * Raised when the document declares a version that is not registered in the
+ * registry at all (e.g. a value that has never existed).
+ *
+ * Distinct from {@link UnsupportedLegacyVersionError} (intentional retirement)
+ * and {@link FutureVersionError} (newer than `latest`).
+ *
+ * @public
+ */
+export class UnknownVersionError extends ValidationFailedError {
+  /**
+   * The version the document declared. When `processOrThrow` throws for a
+   * value the comparator rejects outright, this is that raw value.
+   */
+  public readonly detectedVersion: Version;
+
+  public constructor(detectedVersion: Version, options?: VersionErrorOptions) {
+    super(
+      ...versionErrorParts(
+        ErrorCode.UnknownVersion,
+        `Detected version ${String(detectedVersion)} is not registered.`,
+        options,
+      ),
+    );
+    this.name = 'UnknownVersionError';
+    this.detectedVersion = detectedVersion;
+  }
+}
+
+/**
+ * Raised when the detected version is newer than {@link Registry.latest}.
+ *
+ * Typically means the producing application is ahead of the consuming one and
+ * the consumer must be upgraded.
+ *
+ * @public
+ */
+export class FutureVersionError extends ValidationFailedError {
+  public readonly detectedVersion: Version;
+  public readonly latestVersion: Version;
+
+  public constructor(
+    detectedVersion: Version,
+    latestVersion: Version,
+    options?: VersionErrorOptions,
+  ) {
+    super(
+      ...versionErrorParts(
+        ErrorCode.FutureVersion,
+        `Detected version ${String(detectedVersion)} is newer than the latest supported ` +
+          `version ${String(latestVersion)}.`,
+        options,
+      ),
+    );
+    this.name = 'FutureVersionError';
+    this.detectedVersion = detectedVersion;
+    this.latestVersion = latestVersion;
+  }
+}
+
+/**
+ * Raised when the detected version was intentionally retired via
+ * {@link RegistryConfig.minSupportedVersion}.
+ *
+ * Distinct from {@link UnknownVersionError}: the version *existed*, but the
+ * registry no longer ships migrations for it.
+ *
+ * @public
+ */
+export class UnsupportedLegacyVersionError extends ValidationFailedError {
+  public readonly detectedVersion: Version;
+  public readonly minSupportedVersion: Version;
+
+  public constructor(
+    detectedVersion: Version,
+    minSupportedVersion: Version,
+    options?: VersionErrorOptions,
+  ) {
+    super(
+      ...versionErrorParts(
+        ErrorCode.UnsupportedLegacyVersion,
+        `Detected version ${String(detectedVersion)} has been retired; ` +
+          `minimum supported version is ${String(minSupportedVersion)}.`,
+        options,
+      ),
+    );
+    this.name = 'UnsupportedLegacyVersionError';
+    this.detectedVersion = detectedVersion;
+    this.minSupportedVersion = minSupportedVersion;
   }
 }
 

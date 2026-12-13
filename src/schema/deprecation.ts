@@ -5,7 +5,9 @@
  * deprecated for at least one major version so consumers have time to migrate
  * to the replacement. The schema records each deprecation; the registry
  * surfaces them as {@link ValidationIssue | warnings} on every
- * {@link ProcessResult}.
+ * {@link ProcessResult}, stamped `stage: 'source'` when found on the raw
+ * input and `stage: 'migrated'` when found on the migration chain's output
+ * (a concrete path already reported at `source` is not reported again).
  *
  * The runtime walker that materialises warnings lives in
  * `./deprecationWalker.ts` and is added in a follow-up commit.

@@ -32,7 +32,11 @@ export {
   ValidationFailedError,
   VersionedJsonError,
 } from './core/errors.js';
-export type { ErrorCodeValue } from './core/errors.js';
+export type {
+  ErrorCodeValue,
+  ValidationFailedOptions,
+  VersionErrorOptions,
+} from './core/errors.js';
 
 export {
   integerVersionComparator,
@@ -52,7 +56,7 @@ export { formatPath, InvalidPathError, parsePath } from './schema/path.js';
 export type { PathSegment } from './schema/path.js';
 
 export { defineMigration } from './migration/migration.js';
-export type { Migration, MigrationInput } from './migration/migration.js';
+export type { Migration, MigrationInput, SchemaMigrationInput } from './migration/migration.js';
 export { createMigrator } from './migration/migrator.js';
 export type { AnyMigration, Migrator, MigratorOptions } from './migration/migrator.js';
 

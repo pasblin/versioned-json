@@ -397,7 +397,7 @@ describe('S6 – ok:false without issues', () => {
     const v2 = defineSchema({ version: 2, validator: emptyFailure });
     const registry = createRegistry({
       schemas: [v1, v2],
-      migrations: [defineMigration({ from: 1, to: 2, up: (d: object) => d })],
+      migrations: [defineMigration({ from: 1, to: 2, up: (d: object) => ({ ...d, version: 2 }) })],
       latest: v2,
     });
     const result = registry.process({ version: 1 });

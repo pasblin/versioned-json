@@ -1,0 +1,15 @@
+---
+'@pasblin/versioned-json': minor
+---
+
+Make the registry pipeline order and error reporting precise. Behaviour changes:
+
+- **Deprecation warnings are produced on raw data and carry a `stage`.** The source schema's deprecations are walked on the raw input (`stage: 'source'`), before validation, so validator defaults and transforms never create or hide warnings and a field a strict validator strips is still reported. The latest schema's deprecations are walked on the raw migrated output (`stage: 'migrated'`) and only when at least one migration ran. When the source is already at `latest`, only the source walk runs. Previously warnings had no `stage`, the latest walk ran on validated data, and it only ran when the whole run succeeded.
+- **Deprecation warnings are deduplicated.** The latest walk skips any concrete path the source walk already reported.
+- **Warnings are returned in the order they were produced, also on failure.** A migrated ok run returns: source deprecations, source validator warnings, latest deprecations, latest validator warnings. Warnings produced before a failure are part of the failed result.
+- **Hooks fire when their event happens.** `onDeprecation` fires once per returned warning as soon as it is produced; `onMigration` fires once per applied step right after the chain completes, even if the output check or the latest validation then fails (never when no step ran or the chain throws).
+- **New output version check.** After at least one migration, the output must declare the latest version (read with `resolveVersion` if configured, else the own `versionField`, with no `assumeVersion` fallback). Otherwise the run fails with a single `MIGRATION_OUTPUT_INVALID` error (`meta: { expected, actual }`, `actual` is `null` when the output declares none) and the latest walk and validation do not run. Migrations that did not stamp the new version now fail loudly.
+- **`strictSource: false` attribution.** When the latest validation fails after a migration and the raw input is itself invalid for its source schema, only the source errors are returned (stage `source`); otherwise `MIGRATION_OUTPUT_INVALID` plus the migrated-stage errors, as before.
+- **`processOrThrow` errors.** It still throws an `instanceof ValidationFailedError`, now carrying `errors`, `warnings` and `meta`, with a message naming the first issue's code and message. Version-detection failures throw the matching subclass: `MissingVersionError`, `UnknownVersionError`, `FutureVersionError`, `UnsupportedLegacyVersionError`, which now extend `ValidationFailedError` (their constructors stay compatible).
+- **`defineMigration` overload.** `defineMigration({ from: schemaV1, to: schemaV2, up })` infers the types of `up` and `down` from the schemas; the `{ from: 1, to: 2, up }` form keeps working.
+- **Types.** `ProcessMeta`, `ProcessOk`, `ProcessErr` and `ProcessResult` take an optional version type parameter; registries now return `meta.detectedVersion` / `meta.targetVersion` typed as the registered versions instead of `number | string`.

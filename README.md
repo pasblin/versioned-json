@@ -78,10 +78,11 @@ const schemaV2 = defineSchema({
   deprecated: [{ path: 'title', sinceVersion: 2, replacement: 'name' }],
 });
 
-// 2. Migrate v(n) → v(n+1) with explicit defaults.
+// 2. Migrate v(n) → v(n+1) with explicit defaults. Passing the schemas types
+//    `doc` as DocV1 and checks that `up` returns a DocV2.
 const m1to2 = defineMigration({
-  from: 1,
-  to: 2,
+  from: schemaV1,
+  to: schemaV2,
   up: (doc) => ({ ...doc, version: 2 as const, tags: [] }),
 });
 
@@ -109,6 +110,27 @@ if (result.ok) {
 > see
 > [Zod schemas: strict objects silently strip unknown keys](#zod-schemas-strict-objects-silently-strip-unknown-keys).
 
+### Throwing instead of branching
+
+`registry.processOrThrow(input)` returns the latest document or throws a
+`ValidationFailedError` that carries the whole failed result (`errors`,
+`warnings`, `meta`); its message names the first issue
+(`Validation produced 1 error(s); first: [MIGRATION_FAILED] …`). Version
+problems throw the matching subclass — `MissingVersionError`,
+`UnknownVersionError`, `FutureVersionError` or
+`UnsupportedLegacyVersionError` — and every one of them is still an
+`instanceof ValidationFailedError` and `instanceof VersionedJsonError`.
+
+```ts
+try {
+  const doc = registry.processOrThrow(input);
+} catch (e) {
+  if (e instanceof FutureVersionError) askUserToUpgradeTheApp();
+  else if (e instanceof ValidationFailedError) report(e.errors, e.warnings);
+  else throw e;
+}
+```
+
 ## Migration output must satisfy the latest schema
 
 `registry.process()` re-validates the migrated document against the **latest**
@@ -129,17 +151,19 @@ const V2 = z.object({ version: z.literal(2), title: z.string(), id: z.number().n
 
 // BROKEN: forgets to materialize `id`. process() on a v1 document returns
 // ok: false — v2 validation fails on the MIGRATED output, not on the input.
+// (With the schema form, `from: schemaV1, to: schemaV2`, TypeScript already
+// rejects this `up` at compile time.)
 const broken = defineMigration({
   from: 1,
   to: 2,
-  up: (doc) => ({ ...doc, version: 2 as const }),
+  up: (doc: z.infer<typeof V1>) => ({ ...doc, version: 2 as const }),
 });
 
 // FIXED: the new field ships with an explicit default (project policy #3).
 const fixed = defineMigration({
   from: 1,
   to: 2,
-  up: (doc) => ({ ...doc, version: 2 as const, id: null }),
+  up: (doc: z.infer<typeof V1>) => ({ ...doc, version: 2 as const, id: null }),
 });
 ```
 
@@ -147,6 +171,20 @@ Rule of thumb: **tightening a schema between versions is migration work, not
 schema work.** Every `up` must return a document that fully satisfies its
 target version's schema, so the chain's final output is valid against
 `latest`.
+
+Every migration must also **stamp its target version**. Before validating,
+the registry reads the version of the chain's output with the same
+detection as the input (`resolveVersion`, else `versionField`; never
+`assumeVersion`). If it is missing or is not `latest`, the result fails with
+a single `MIGRATION_OUTPUT_INVALID` issue (`stage: 'migrated'`,
+`meta: { expected, actual }`, `actual` is `null` when absent) — otherwise a
+stored result could be migrated a second time on its next read.
+
+With `strictSource: false` the input is not validated before migrating. If
+the migrated output then fails, the registry validates the input against
+its source schema to attribute the failure: when the input itself is
+invalid you get the source-stage errors (the input was bad), otherwise
+`MIGRATION_OUTPUT_INVALID` (the migration under-delivered).
 
 This failure mode is programmatically distinguishable: when the migrated
 output fails latest-schema validation, `result.errors` starts with a
@@ -171,19 +209,19 @@ if (!result.ok) {
 cover the simplest case (`{ version: 1 }` at the top of every document); the
 rest are essential for real adoption.
 
-| Option                | Type                               | Default             | When to use                                                                                                            |
-| --------------------- | ---------------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `schemas`             | `Schema[]`                         | —                   | Required. Every historical version, in any order.                                                                      |
-| `migrations`          | `Migration[]`                      | —                   | Required. One per `v(n) → v(n+1)` step.                                                                                |
-| `latest`              | `Schema<V, TLatest>`               | —                   | Required. Pinpoints the latest schema and lets TS infer the output type.                                               |
-| `versionField`        | `string`                           | `'version'`         | Override when the version key is not the root `version` field.                                                         |
-| `resolveVersion`      | `(input) => V \| undefined`        | _none_              | Pluggable detection strategy when the version is not at the root.                                                      |
-| `comparator`          | `VersionComparator<V>`             | `integerVersion…`   | `lexicographicVersionComparator` for strings that sort as text (e.g. `'2024-01'`); it is not semver.                   |
-| `minSupportedVersion` | `V`                                | smallest registered | Soft-retire old versions; documents below this bound are rejected.                                                     |
-| `assumeVersion`       | `V`                                | _none_              | Treat documents missing the version field as this version (legacy adoption). Must be a registered version `<= latest`. |
-| `strictSource`        | `boolean`                          | `true`              | When `false`, skip validation against the source schema before migrating.                                              |
-| `onMigration`         | `(step: AppliedMigration) => void` | _none_              | Observability hook fired once per applied migration step.                                                              |
-| `onDeprecation`       | `(issue: ValidationIssue) => void` | _none_              | Observability hook fired once per deprecation warning emitted.                                                         |
+| Option                | Type                               | Default             | When to use                                                                                                                     |
+| --------------------- | ---------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `schemas`             | `Schema[]`                         | —                   | Required. Every historical version, in any order.                                                                               |
+| `migrations`          | `Migration[]`                      | —                   | Required. One per `v(n) → v(n+1)` step.                                                                                         |
+| `latest`              | `Schema<V, TLatest>`               | —                   | Required. Pinpoints the latest schema and lets TS infer the output type.                                                        |
+| `versionField`        | `string`                           | `'version'`         | Override when the version key is not the root `version` field.                                                                  |
+| `resolveVersion`      | `(input) => V \| undefined`        | _none_              | Pluggable detection strategy when the version is not at the root.                                                               |
+| `comparator`          | `VersionComparator<V>`             | `integerVersion…`   | `lexicographicVersionComparator` for strings that sort as text (e.g. `'2024-01'`); it is not semver.                            |
+| `minSupportedVersion` | `V`                                | smallest registered | Soft-retire old versions; documents below this bound are rejected.                                                              |
+| `assumeVersion`       | `V`                                | _none_              | Treat documents missing the version field as this version (legacy adoption). Must be a registered version `<= latest`.          |
+| `strictSource`        | `boolean`                          | `true`              | When `false`, skip validation against the source schema before migrating (it still runs to attribute a failed migrated output). |
+| `onMigration`         | `(step: AppliedMigration) => void` | _none_              | Observability hook fired once per applied migration step.                                                                       |
+| `onDeprecation`       | `(issue: ValidationIssue) => void` | _none_              | Observability hook fired once per deprecation warning emitted.                                                                  |
 
 A document already at `latest` is validated exactly once, even with
 `strictSource: true`.
@@ -260,6 +298,9 @@ version from the document's shape instead, with `resolveVersion`:
 // Era A (oldest): no marker, no `language` key.
 // Era B: no marker, HAS `language`.
 // Era C (current): explicit `_schemaVersion`.
+// The migrations must produce what the resolver reads: m1to2 adds
+// `language` and m2to3 sets `_schemaVersion: 3`, otherwise the output
+// version check rejects the result.
 createRegistry({
   schemas: [schemaV1, schemaV2, schemaV3],
   migrations: [m1to2, m2to3],
@@ -341,12 +382,17 @@ createRegistry({
 
 Semantics:
 
-- `onMigration` fires once per applied step, in pipeline order, only
-  after the full migration succeeds. It is not called when the source
-  document is already at `latest`.
-- `onDeprecation` fires once per warning emitted by either the source
-  schema (during the source-document walk) or the latest schema (during
-  the post-migration walk).
+- Hooks fire when their event happens, not on final success. The pipeline
+  order is: source deprecation walk → strict source validation → migration
+  chain → `onMigration` → output version check → latest deprecation walk →
+  latest validation.
+- `onMigration` fires once per applied step, in pipeline order, as soon as
+  the whole chain has run — also when the output then fails the version
+  check or latest validation (matching `meta.appliedMigrations`). It is not
+  called when no step ran or when a step throws.
+- `onDeprecation` fires once per returned deprecation warning, right when
+  it is found: by the source-schema walk over the raw input, or by the
+  latest-schema walk over the raw migrated output.
 - Hooks must not throw; thrown errors propagate and abort `process(...)`.
   Wrap with `try/catch` in user code if you need at-most-once-delivery
   semantics.
@@ -544,8 +590,8 @@ const schemaV2 = defineSchema({
 });
 
 const m1to2 = defineMigration({
-  from: 1,
-  to: 2,
+  from: schemaV1,
+  to: schemaV2,
   up: (doc) => ({ ...doc, version: 2 as const, tags: [] }),
 });
 
@@ -628,6 +674,7 @@ result.warnings;
 //     severity: 'warning',
 //     code: 'DEPRECATED_FIELD',
 //     path: 'parents[0].children[1].oldId',
+//     stage: 'source',
 //     message:
 //       'Field "parents[0].children[1].oldId" is deprecated since version 3 ' +
 //       'and is scheduled for removal in version 5; ' +
@@ -646,12 +693,25 @@ result.warnings;
 Deprecation warnings never block: `result.ok` stays `true` and `result.data`
 holds the migrated document. Use them to drive logging, telemetry or UI hints.
 
+Where a warning comes from is in its `stage`:
+
+- `stage: 'source'` — found in the **raw input** by the walk of the source
+  schema's deprecations (above: a v3 input). Validator defaults and
+  transforms never create or hide these, and a field a strict validator
+  strips is still reported.
+- `stage: 'migrated'` — found in the **raw migrated output** by the walk of
+  the latest schema's deprecations (only when a migration ran). A concrete
+  path already reported with `stage: 'source'` is not reported again.
+
+Warnings are returned in the order they were produced, and they are part of
+the result even when the document then fails.
+
 ## Real-world example: a recipe document family
 
 The library's own integration test (
 [`src/__tests__/recipe.integration.test.ts`](./src/__tests__/recipe.integration.test.ts)
-) walks a realistic 4-version family. The shape below is condensed but real —
-it is the exact pipeline the test runs against fixtures `v1.json` … `v4.json`.
+) walks a realistic 4-version family. The shape below is a condensed version
+of the pipeline the test runs against fixtures `v1.json` … `v4.json`.
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -717,13 +777,13 @@ const schemaV4 = defineSchema({
 
 // --- Migrations: each one applies its own explicit defaults ---------------
 const m1to2 = defineMigration({
-  from: 1,
-  to: 2,
+  from: schemaV1,
+  to: schemaV2,
   up: (doc) => ({ ...doc, version: 2 as const, notes: 'NONE' }),
 });
 const m2to3 = defineMigration({
-  from: 2,
-  to: 3,
+  from: schemaV2,
+  to: schemaV3,
   up: (doc) => ({
     ...doc,
     version: 3 as const,
@@ -732,8 +792,8 @@ const m2to3 = defineMigration({
   }),
 });
 const m3to4 = defineMigration({
-  from: 3,
-  to: 4,
+  from: schemaV3,
+  to: schemaV4,
   up: (doc) => ({
     ...doc,
     version: 4 as const,
@@ -777,7 +837,8 @@ when `minSupportedVersion: 3` is configured.
 
 - **Field deprecation**: declare `deprecated: [{ path, sinceVersion, ... }]`
   on the schema where the field becomes obsolete. The registry emits a
-  `DEPRECATED_FIELD` warning every time it is present in an input.
+  `DEPRECATED_FIELD` warning every time it is present in an input
+  (`stage: 'source'`) or in a migration's output (`stage: 'migrated'`).
 - **Version retirement**: when telemetry says no live documents are still on
   v(n), bump `minSupportedVersion` to `n+1`. Documents declaring v(n) will
   now be rejected with `UNSUPPORTED_LEGACY_VERSION` instead of being

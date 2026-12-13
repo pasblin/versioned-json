@@ -66,9 +66,11 @@ export interface ValidationIssue {
   readonly meta?: Readonly<Record<string, unknown>>;
   /**
    * Pipeline stage that produced this issue. Stamped by the registry on every
-   * issue emitted by a schema validator; absent on issues that are not tied
-   * to a validation stage (version detection, migration failures, deprecation
-   * warnings) and on issues produced outside a registry run.
+   * issue emitted by a schema validator and on deprecation warnings
+   * (`source` for the walk over the raw input, `migrated` for the walk over
+   * the migration chain's output); absent on issues that are not tied to a
+   * pipeline stage (version detection, migration failures) and on issues
+   * produced outside a registry run.
    */
   readonly stage?: ValidationStage;
 }
@@ -87,14 +89,16 @@ export interface AppliedMigration {
  * Metadata produced by {@link Registry.process | a registry run}.
  *
  * Exposed so callers can build telemetry without re-deriving the data.
+ * `V` is the registry's version type (`1 | 2 | 3` for literal integer
+ * versions); it defaults to {@link Version} for code that does not care.
  *
  * @public
  */
-export interface ProcessMeta {
+export interface ProcessMeta<V extends Version = Version> {
   /** The version detected on the raw input. */
-  readonly detectedVersion: Version;
+  readonly detectedVersion: V;
   /** The version of the schema used for the final validation. */
-  readonly targetVersion: Version;
+  readonly targetVersion: V;
   /**
    * Ordered list of migrations applied to reach `targetVersion`.
    *
@@ -108,14 +112,14 @@ export interface ProcessMeta {
  *
  * @public
  */
-export interface ProcessOk<T> {
+export interface ProcessOk<T, V extends Version = Version> {
   readonly ok: true;
   /** The validated, fully-migrated document, typed as the latest version. */
   readonly data: T;
   /** Non-blocking issues (deprecations, soft warnings, etc.). */
   readonly warnings: readonly ValidationIssue[];
   /** Run metadata. */
-  readonly meta: ProcessMeta;
+  readonly meta: ProcessMeta<V>;
 }
 
 /**
@@ -127,7 +131,7 @@ export interface ProcessOk<T> {
  *
  * @public
  */
-export interface ProcessErr {
+export interface ProcessErr<V extends Version = Version> {
   readonly ok: false;
   /** Blocking issues. Non-empty by construction. */
   readonly errors: readonly ValidationIssue[];
@@ -137,7 +141,7 @@ export interface ProcessErr {
    * Run metadata. May be partial: e.g. when version detection fails we still
    * report `detectedVersion` as the raw value seen (or `null`).
    */
-  readonly meta: Partial<ProcessMeta>;
+  readonly meta: Partial<ProcessMeta<V>>;
 }
 
 /**
@@ -156,7 +160,7 @@ export interface ProcessErr {
  *
  * @public
  */
-export type ProcessResult<T> = ProcessOk<T> | ProcessErr;
+export type ProcessResult<T, V extends Version = Version> = ProcessOk<T, V> | ProcessErr<V>;
 
 /**
  * Generic, lower-level result used by adapters and internal helpers.
