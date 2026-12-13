@@ -5,11 +5,23 @@
  * @packageDocumentation
  */
 
-import { chmod, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  readFile,
+  realpath,
+  rename,
+  stat,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { UpgradeDeps } from './upgrade.js';
+
+const isMissing = (e: unknown): boolean =>
+  typeof e === 'object' && e !== null && (e as NodeJS.ErrnoException).code === 'ENOENT';
 
 /**
  * Writes `data` to `path` atomically: the content goes to a temporary file in
@@ -18,18 +30,45 @@ import type { UpgradeDeps } from './upgrade.js';
  * leaves any existing target untouched. The temp file is removed on failure.
  * An existing target keeps its permission bits.
  *
+ * - A symbolic link is followed: the link survives and its target receives
+ *   the content (a dangling link gets its target created).
+ * - A target that exists but is not a regular file (a device such as
+ *   `/dev/null` or `/dev/stdout`, a named pipe, a process substitution) is
+ *   written directly, as a plain `writeFile` would.
+ *
  * @internal
  */
 export const writeFileAtomic = async (path: string, data: string): Promise<void> => {
+  let target: string;
+  try {
+    target = await realpath(path);
+  } catch (e) {
+    if (!isMissing(e)) throw e;
+    // Missing target. A dangling symbolic link still has to keep the link:
+    // write through it so the link's target is created.
+    const link = await lstat(path).catch(() => undefined);
+    if (link?.isSymbolicLink() === true) {
+      await writeFile(path, data, 'utf-8');
+      return;
+    }
+    target = path;
+  }
+  const existing = await stat(target).catch((e: unknown) => {
+    if (isMissing(e)) return undefined;
+    throw e;
+  });
+  if (existing !== undefined && !existing.isFile()) {
+    await writeFile(target, data, 'utf-8');
+    return;
+  }
   const tmp = join(
-    dirname(path),
-    `.${basename(path)}.${String(process.pid)}.${Math.random().toString(36).slice(2)}.tmp`,
+    dirname(target),
+    `.${basename(target)}.${String(process.pid)}.${Math.random().toString(36).slice(2)}.tmp`,
   );
   try {
     await writeFile(tmp, data, { encoding: 'utf-8', flag: 'wx' });
-    const existing = await stat(path).catch(() => undefined);
     if (existing !== undefined) await chmod(tmp, existing.mode & 0o7777);
-    await rename(tmp, path);
+    await rename(tmp, target);
   } catch (e) {
     await unlink(tmp).catch(() => undefined);
     throw e;

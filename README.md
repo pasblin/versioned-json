@@ -887,9 +887,11 @@ Options:
   export). CommonJS output from `tsc` (`exports.default = registry`) is
   supported.
 - `--out <path>` — write the migrated document to a file; defaults to stdout.
-  The file is written atomically (temp file + rename), a failed document
-  never touches an existing `--out`, and upgrading in place (`--out` equal to
-  the input) works.
+  A regular file is written atomically (temp file + rename) and keeps its
+  permission bits, a failed document never touches an existing `--out`, and
+  upgrading in place (`--out` equal to the input) works. A symbolic link is
+  followed (the link stays, its target gets the content), and a target that
+  is not a regular file (`/dev/stdout`, a named pipe) is written directly.
 - `--pretty` — pretty-print the JSON output (2 spaces).
 - `--quiet` — suppress warnings on stderr.
 - `--allow-failed` — exit `0` even when the document fails validation or

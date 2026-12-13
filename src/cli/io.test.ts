@@ -1,5 +1,17 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -59,9 +71,56 @@ describe('writeFileAtomic', () => {
     },
   );
 
-  it('rejects and cleans the temp file when the final rename fails', async () => {
+  it.skipIf(process.platform === 'win32')(
+    'writes through a symbolic link: the link survives and its target gets the content',
+    async () => {
+      const real = join(dir, 'real.json');
+      const link = join(dir, 'link.json');
+      await writeFile(real, 'old');
+      await symlink(real, link);
+      await writeFileAtomic(link, 'new');
+      expect((await lstat(link)).isSymbolicLink()).toBe(true);
+      expect(await readFile(real, 'utf-8')).toBe('new');
+      expect((await readdir(dir)).sort()).toEqual(['link.json', 'real.json']);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'creates the target of a dangling symbolic link and keeps the link',
+    async () => {
+      const real = join(dir, 'missing.json');
+      const link = join(dir, 'link.json');
+      await symlink(real, link);
+      await writeFileAtomic(link, 'new');
+      expect((await lstat(link)).isSymbolicLink()).toBe(true);
+      expect(await readFile(real, 'utf-8')).toBe('new');
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'writes directly to a non-regular file such as the null device',
+    async () => {
+      await writeFileAtomic('/dev/null', 'data');
+      expect((await stat('/dev/null')).isCharacterDevice()).toBe(true);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'writes directly into a named pipe so its reader receives the data',
+    async () => {
+      const fifo = join(dir, 'pipe');
+      execFileSync('mkfifo', [fifo]);
+      const received = readFile(fifo, 'utf-8');
+      await writeFileAtomic(fifo, '{"a":1}\n');
+      expect(await received).toBe('{"a":1}\n');
+      expect((await lstat(fifo)).isFIFO()).toBe(true);
+      expect(await readdir(dir)).toEqual(['pipe']);
+    },
+  );
+
+  it('rejects when the target is a directory and leaves it untouched', async () => {
     const target = join(dir, 'out.json');
-    // A non-empty directory cannot be replaced by a file: rename fails.
+    // A directory is not a regular file: the direct write fails with EISDIR.
     await mkdir(target);
     await writeFile(join(target, 'keep.txt'), 'keep');
     await expect(writeFileAtomic(target, 'new')).rejects.toThrow();
